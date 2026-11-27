@@ -1,60 +1,114 @@
 # Cloudflare Tunnel 控制面板
 
-一个面向 Windows 的 Cloudflare Tunnel 图形面板：调用 Cloudflare 官方 `cloudflared.exe`，把快速隧道、Token 命名隧道和本地托管隧道的常用操作收进一个 6 MB 的单文件 EXE。
+一个面向 Windows 的 Cloudflare Tunnel 图形面板：调用 Cloudflare 官方 `cloudflared.exe`，把快速隧道、Token 命名隧道和本地托管隧道的常用操作收进一个约 6 MB 的单文件 EXE。
+
+[![Release](https://img.shields.io/github/v/release/loongsg/cf-tunnel-gui?label=release&color=orange)](https://github.com/loongsg/cf-tunnel-gui/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)](#系统要求)
+[![cloudflared](https://img.shields.io/badge/cloudflared-2026.11.2-blue)](https://github.com/cloudflare/cloudflared/releases/tag/2026.11.2)
 
 > 非 Cloudflare 官方项目。程序只负责拼装参数、启动/停止 `cloudflared.exe` 并展示状态，流量走 Cloudflare 官方隧道网络。
 
 ## 截图
 
-浅色主题：
+| 深色主界面（默认主题） | 深色设置页 |
+| --- | --- |
+| ![深色主界面](docs/screenshots/main-dark.png) | ![深色设置页](docs/screenshots/settings-dark.png) |
+
+| 入口规则（ingress） | 关于页 |
+| --- | --- |
+| ![入口规则](docs/screenshots/ingress.png) | ![关于页](docs/screenshots/about.png) |
+
+<details>
+<summary>查看浅色主题</summary>
 
 ![浅色主界面](docs/screenshots/main-light.png)
 
-深色主题：
-
-![深色主界面](docs/screenshots/main-dark.png)
-
-深色设置页（默认主题）：
-
-![深色设置页](docs/screenshots/settings-dark.png)
-
-入口规则（ingress）：
-
-![入口规则](docs/screenshots/ingress.png)
-
-关于页：
-
-![关于页](docs/screenshots/about.png)
+</details>
 
 ## 功能
 
-- **三种模式**
-  - 快速隧道：一条命令拿到 `*.trycloudflare.com` 临时地址，适合临时演示。
-  - Token 命名隧道：粘贴 Cloudflare 控制台给的 Tunnel Token，后台常驻固定域名。
-  - 本地托管隧道：浏览器授权登录 Cloudflare，创建/选择隧道、维护 ingress、绑定 DNS 路由，再由本地 `cloudflared` 运行。
-- **多配置**：左侧可建多条配置；每个配置有独立进程、日志、metrics 端口和公网地址，可同时运行不同的隧道。
-- **配置隔离**：同一命名隧道/同一 Token 不允许在另一个配置里重复启动，避免同一条隧道跑出两个连接器。
-- **便携存储**：默认把 `config.json`、`logs/`、`profiles/` 写在 EXE 同目录；整个目录复制走即可换机继续用。
-- **路径记忆**：记住手动选择的 `cloudflared.exe`；路径失效时回退到 EXE 同目录并提示。
-- **托盘与启动项**：关闭可最小化到托盘；支持开机自启、启动后自动运行上次隧道。
-- **服务模式**：调用官方 `cloudflared service install/uninstall`，通过 UAC 提权执行。
-- **日志**：按配置/级别过滤、搜索、暂停滚动、导出；默认对邮箱和 Token 做脱敏。
-- **界面**：默认深色主题、明/暗/跟随系统、公网地址一键复制/打开、二维码、单实例运行。
-- **防误删**：删除配置、删除 ingress 规则、删除远程隧道、清空日志、卸载服务、运行中退出都有二次确认；只剩一个配置时禁止删除。
-- **关于页**：内置 GitHub 仓库、Releases、Issues 链接和一键复制仓库地址。
+**三种隧道模式**
 
-## 下载与使用
+- 快速隧道：一条命令拿到 `*.trycloudflare.com` 临时地址，适合临时演示。
+- Token 命名隧道：粘贴 Cloudflare 控制台生成的 Tunnel Token，使用后台绑定的固定域名。
+- 本地托管隧道：浏览器授权登录 Cloudflare，创建/选择隧道、维护 ingress、绑定 DNS 路由，再由本地 `cloudflared` 运行。
 
-1. 到 [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest) 下载 `CloudflareTunnelPanel-v2.1.1.exe`。
-2. 把 EXE 放到一个**可写目录**（不要放 `Program Files`）。
-3. 首次启动后，在「设置 → cloudflared 运行文件」点「一键下载官方 cloudflared」，或点「选择…」指定已有的 `cloudflared.exe`。也可以直接把 `cloudflared.exe` 放在 EXE 同目录，程序会自动检测。
+**多配置与并行**
+
+- 左侧可建多条配置；每个配置有独立进程、日志、metrics 端口和公网地址。
+- 不同隧道可以同时运行；同一命名隧道/同一 Token 不允许重复启动，避免跑出两个连接器。
+- 支持内联改名、单配置启停和全部停止。
+
+**便携与桌面集成**
+
+- 默认把 `config.json`、`logs/`、`profiles/` 写在 EXE 同目录，整个目录复制走即可换机继续用。
+- 记住手动选择的 `cloudflared.exe`；路径失效时回退到 EXE 同目录并提示。
+- 关闭可最小化到托盘；支持开机自启、启动后自动运行上次隧道。
+- 调用官方 `cloudflared service install/uninstall`，通过 UAC 提权安装或卸载服务。
+
+**界面与安全**
+
+- 默认深色主题，支持明/暗/跟随系统；公网地址一键复制/打开、二维码、单实例运行。
+- 日志按配置/级别过滤、搜索、暂停滚动、导出；默认对邮箱和 Token 脱敏。
+- 删除配置、删除 ingress 规则、删除远程隧道、清空日志、卸载服务、运行中退出都有二次确认。
+- 关于页内置 GitHub 仓库、Releases、Issues 链接和复制仓库地址。
+
+## 系统要求
+
+| 项目 | 要求 |
+| --- | --- |
+| 系统 | Windows 10 / 11 x64 |
+| 面板 | 约 6 MB，单文件，无需安装运行时 |
+| cloudflared | 约 53 MB，需单独下载，不内置在面板 EXE 中 |
+| 网络 | 能访问 GitHub 与 Cloudflare 官方服务 |
+
+> 建议把面板 EXE 放在可写目录，不要放 `Program Files`。
+
+## 快速开始
+
+1. 到 [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest) 下载 [`CloudflareTunnelPanel-v2.1.1.exe`](https://github.com/loongsg/cf-tunnel-gui/releases/latest/download/CloudflareTunnelPanel-v2.1.1.exe)。
+2. 把 EXE 放到一个可写目录，例如 `D:\CloudflareTunnelPanel\`。
+3. 准备 `cloudflared.exe`：在「设置 → cloudflared 运行文件」点「一键下载官方 cloudflared」，或按下一节手动下载，也可以点「选择…」指定已有文件。
 4. 选择模式、填写参数，点右上角「启动隧道」。
 
-> EXE 约 6 MB，`cloudflared.exe` 约 53 MB，两者独立。程序不会把 cloudflared 打进 EXE。
+发布包的 SHA256 可在 [`SHA256SUMS.txt`](https://github.com/loongsg/cf-tunnel-gui/releases/latest/download/SHA256SUMS.txt) 中核对。
+
+## cloudflared 版本与下载
+
+当前验证版本：**2026.11.2**（Windows amd64，截至 2026-11-27 为官方最新版）。
+
+程序本身不内置 `cloudflared.exe`；首次使用需要单独准备。面板里的「一键下载」直接走 Cloudflare 官方 GitHub Release，不经过第三方。
+
+| 用途 | 地址 |
+| --- | --- |
+| 最新版直接下载 | https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe |
+| 固定 2026.11.2 版本 | https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-windows-amd64.exe |
+| 官方 Releases 页面 | https://github.com/cloudflare/cloudflared/releases |
+
+PowerShell 手动下载：
+
+```powershell
+Invoke-WebRequest `
+  -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" `
+  -OutFile "cloudflared.exe"
+```
+
+下载后建议在官方 Release 页面核对发布方提供的校验信息。把文件改名为 `cloudflared.exe` 放在面板 EXE 同目录，程序会自动识别；也可以在设置页手动选择路径。
+
+> 面板按 `cloudflared version` 的输出解析版本，当前 2026.11.2 已实测兼容。若未来版本改变输出格式，面板会提示无法识别，但仍可尝试启动。
+
+## 三种模式
+
+| 模式 | 适用场景 | 需要准备 | 公网地址 |
+| --- | --- | --- | --- |
+| 快速隧道 Quick | 临时演示、开发联调 | 本地服务地址（默认 `http://localhost:8000`） | `https://xxx.trycloudflare.com`，每次重启变化 |
+| Token 命名隧道 | 已有 Cloudflare 隧道 | 后台生成的 `eyJ…` Token | 后台绑定的自有域名 |
+| 本地托管隧道 | 用面板完成登录、创建和路由 | Cloudflare 账号授权 + 域名 | ingress 中配置的域名 |
 
 ### 快速隧道
 
-「本地服务」填 `http://localhost:8000` 或 `8000`，启动后会在「公网地址」显示临时 URL 和二维码。临时地址每次重启都会变化，只适合测试与演示。
+「本地服务」填 `http://localhost:8000` 或 `8000`，启动后在「公网地址」显示临时 URL 和二维码。临时地址每次重启都会变化，只适合测试与演示。
 
 ### Token 命名隧道
 
@@ -71,7 +125,7 @@
 
 默认便携模式（EXE 同目录）：
 
-```
+```text
 CloudflareTunnelPanel.exe
 config.json
 logs/
@@ -91,6 +145,24 @@ profiles/
 - 同一命名隧道的同一 Token 不建议跑两份：那只是同一条隧道的两个连接器，不会增加入口，还可能互相抢连接。
 - EXE 未做代码签名，首次运行可能触发 SmartScreen；正式分发建议自行签名。
 - 程序不分流、不代理、不修改 `cloudflared` 的传输内容。
+
+## 常见问题
+
+**首次运行被 SmartScreen 拦截？**
+
+EXE 未签名，Windows 会提示“未知发布者”。确认文件来自本仓库 Release 且 SHA256 一致后，可选择「更多信息 → 仍要运行」。正式分发建议自行签名。
+
+**换电脑后 Token 不能用？**
+
+Token 用 Windows DPAPI 加密，只对保存它的 Windows 用户可解密。换机或换用户后重新粘贴 Token。
+
+**提示找不到 cloudflared？**
+
+把 `cloudflared.exe` 放到面板 EXE 同目录，或在「设置 → cloudflared 运行文件」里手动选择/一键下载。路径失效时程序会回退自动探测并提示。
+
+**为什么服务模式只能跑一条隧道？**
+
+官方 `cloudflared service install` 全机只能注册一个服务。多隧道常驻需要计划任务或自写服务包装，面板会明确提示这一限制。
 
 ## 构建
 
@@ -114,14 +186,17 @@ sudo apt-get install mingw-w64
 
 > 仓库只保留 1.6 MB 的中文字体子集 `assets/ui-subset.otf`，不包含 16 MB 的全量 Noto Sans SC。若需重新生成子集，下载全量字体后用 `fontTools` 的 `pyftsubset` 按界面用字重新裁剪即可。
 
-## v2.1.1 更新
+## 版本更新
 
-- 首次启动默认深色，不再跟随系统落进浅色主题；已保存的主题设置不强制迁移。
-- 重做复选框与输入框边框：深色卡片上「开机自启 / 启动后自动运行 / 跳过证书校验」等控件有明确亮边和选中态。
-- ingress 改为响应式布局：宽窗口时域名与本地服务分列并保证最小宽度，窄窗口自动换行，不再被压成 `app.e` / `http://`。
-- 所有删除类操作加确认弹窗，Esc 可取消，危险动作使用红色确认按钮。
-- 关于页增加 GitHub 仓库 / Releases / Issues 链接与复制仓库地址按钮。
+### v2.1.1
+
+- 首次启动默认深色，设置页复选框在深色下清晰可见。
+- ingress 域名/本地服务输入框改为响应式，窄窗口不再被压窄。
+- 删除配置、删除 ingress、删除远程隧道、清空日志、卸载服务、运行中退出均加二次确认。
+- 关于页增加 GitHub 仓库、Releases、Issues 链接。
 - 版本资源更新为 2.1.1.0。
+
+完整说明见 [Release v2.1.1](https://github.com/loongsg/cf-tunnel-gui/releases/tag/v2.1.1)。
 
 ## 已知限制
 
