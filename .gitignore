@@ -1,0 +1,7 @@
+/target/
+/config.json
+/logs/
+/profiles/
+/assets/NotoSansSC-Regular.otf
+*.pdb
+*.log
