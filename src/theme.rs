@@ -67,7 +67,11 @@ pub fn palette(dark: bool) -> Palette {
 
 pub fn apply(ctx: &egui::Context, dark: bool) {
     let p = palette(dark);
-    let mut v = if dark { Visuals::dark() } else { Visuals::light() };
+    let mut v = if dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
 
     v.dark_mode = dark;
     v.override_text_color = Some(p.text);
@@ -132,10 +136,18 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
     style.spacing.interact_size.y = 28.0;
-    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
-    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
-    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
-    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
     style.text_styles.insert(
         egui::TextStyle::Monospace,
         egui::FontId::new(12.5, egui::FontFamily::Monospace),
@@ -154,7 +166,10 @@ pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Res
     let galley = if label.is_empty() {
         None
     } else {
-        Some(ui.painter().layout_no_wrap(label.to_owned(), font.clone(), p.text))
+        Some(
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), font.clone(), p.text),
+        )
     };
     let gap = if galley.is_some() { 7.0 } else { 0.0 };
     let text_w = galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
@@ -179,24 +194,32 @@ pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Res
     );
     let fill = if *checked { ACCENT } else { p.input };
     if *checked && enabled {
-        ui.painter().rect_filled(box_rect, CornerRadius::same(4), fill);
+        ui.painter()
+            .rect_filled(box_rect, CornerRadius::same(4), fill);
         let stroke = Stroke::new(2.0_f32, p.on_accent);
         let c = box_rect.center();
         ui.painter().line_segment(
-            [egui::pos2(box_rect.left() + 4.0, c.y), egui::pos2(c.x - 1.0, box_rect.bottom() - 4.0)],
+            [
+                egui::pos2(box_rect.left() + 4.0, c.y),
+                egui::pos2(c.x - 1.0, box_rect.bottom() - 4.0),
+            ],
             stroke,
         );
         ui.painter().line_segment(
-            [egui::pos2(c.x - 1.0, box_rect.bottom() - 4.0), egui::pos2(box_rect.right() - 3.0, box_rect.top() + 4.0)],
+            [
+                egui::pos2(c.x - 1.0, box_rect.bottom() - 4.0),
+                egui::pos2(box_rect.right() - 3.0, box_rect.top() + 4.0),
+            ],
             stroke,
         );
     } else {
-        ui.painter().rect_filled(box_rect, CornerRadius::same(4), fill);
+        ui.painter()
+            .rect_filled(box_rect, CornerRadius::same(4), fill);
     }
     ui.painter().rect_stroke(
         box_rect,
         CornerRadius::same(4),
-        Stroke::new(if response.hovered() { 2.0 } else { 1.6 }, visuals),
+        Stroke::new(if response.hovered() { 2.0 } else { 1.6_f32 }, visuals),
         egui::StrokeKind::Inside,
     );
     if let Some(g) = galley {
@@ -256,11 +279,9 @@ pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
     } else {
         color
     };
-    let galley = ui.painter().layout_no_wrap(
-        text.to_owned(),
-        egui::FontId::proportional(12.0),
-        color,
-    );
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(12.0), color);
     let pad = egui::vec2(8.0, 4.0);
     let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::hover());
     ui.painter()

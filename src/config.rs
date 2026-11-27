@@ -10,11 +10,12 @@ pub const VERSION: u32 = 2;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiCfg {
-    pub theme: String,          // system | dark | light
-    pub close_action: String,   // tray | exit
+    pub theme: String,        // system | dark | light
+    pub language: String,     // auto | zh-CN | en-US
+    pub close_action: String, // tray | exit
     pub start_minimized: bool,
     pub window: Option<[f32; 4]>, // x, y, w, h
-    pub log_level: String,      // debug | info | warn | error
+    pub log_level: String,        // debug | info | warn | error
     pub mask_sensitive: bool,
 }
 
@@ -22,6 +23,7 @@ impl Default for UiCfg {
     fn default() -> Self {
         Self {
             theme: "dark".into(),
+            language: "auto".into(),
             close_action: "tray".into(),
             start_minimized: false,
             window: None,
@@ -117,11 +119,19 @@ impl Profile {
         }
     }
 
-    pub fn mode_label(&self) -> &'static str {
+    pub fn mode_short_key(&self) -> &'static str {
         match self.mode.as_str() {
-            "token" => "命名隧道 · Token",
-            "local" => "本地托管隧道",
-            _ => "快速隧道",
+            "token" => "mode.short_token",
+            "local" => "mode.short_local",
+            _ => "mode.short_quick",
+        }
+    }
+
+    pub fn mode_label_key(&self) -> &'static str {
+        match self.mode.as_str() {
+            "token" => "mode.token",
+            "local" => "mode.local",
+            _ => "mode.quick",
         }
     }
 }
@@ -143,7 +153,10 @@ impl Default for Config {
             version: VERSION,
             ui: UiCfg::default(),
             cloudflared_path: String::new(),
-            profiles: vec![Profile::new_quick("p1", "本地开发")],
+            profiles: vec![Profile::new_quick(
+                "p1",
+                &crate::i18n::t("default.profile_name"),
+            )],
             last_profile: "p1".into(),
             autostart_last_tunnel: false,
         }
@@ -159,11 +172,13 @@ impl Config {
     }
     pub fn selected_mut(&mut self) -> Option<&mut Profile> {
         let id = self.last_profile.clone();
-        let idx = self
-            .profiles
-            .iter()
-            .position(|p| p.id == id)
-            .or_else(|| if self.profiles.is_empty() { None } else { Some(0) });
+        let idx = self.profiles.iter().position(|p| p.id == id).or_else(|| {
+            if self.profiles.is_empty() {
+                None
+            } else {
+                Some(0)
+            }
+        });
         match idx {
             Some(i) => Some(&mut self.profiles[i]),
             None => None,
@@ -177,7 +192,12 @@ impl Config {
         self.selected().map(|p| p.id.clone()).unwrap_or_default()
     }
     pub fn new_id(&self) -> String {
-        let n = self.profiles.iter().filter_map(|p| p.id.strip_prefix('p')).count() + 1;
+        let n = self
+            .profiles
+            .iter()
+            .filter_map(|p| p.id.strip_prefix('p'))
+            .count()
+            + 1;
         format!("p{n}")
     }
 }
@@ -199,16 +219,17 @@ pub fn forced_appdata() -> bool {
 }
 
 pub fn set_storage_portable(portable: bool) -> Result<(), String> {
-    let dir = exe_dir().ok_or_else(|| "无法确定 EXE 所在目录".to_string())?;
+    let dir = exe_dir().ok_or_else(|| crate::i18n::t("error.exe_dir"))?;
     let flag = dir.join("portable.txt");
     let user = dir.join("use-appdata.txt");
     if portable {
         std::fs::write(&flag, b"portable\n")
-            .map_err(|e| format!("写入 portable.txt 失败：{e}"))?;
+            .map_err(|e| crate::i18n::tf("error.write_portable", &[("error", &e.to_string())]))?;
         let _ = std::fs::remove_file(&user);
     } else {
-        std::fs::write(&user, b"use-appdata\n")
-            .map_err(|e| format!("写入 use-appdata.txt 失败：{e}"))?;
+        std::fs::write(&user, b"use-appdata\n").map_err(|e| {
+            crate::i18n::tf("error.write_appdata_flag", &[("error", &e.to_string())])
+        })?;
         let _ = std::fs::remove_file(&flag);
     }
     Ok(())
@@ -256,11 +277,11 @@ pub fn config_dir() -> PathBuf {
 }
 
 /// 本次实际使用的存储位置：便携 / 用户目录。
-pub fn storage_label() -> &'static str {
+pub fn storage_label_key() -> &'static str {
     if exe_dir().map(|d| d == config_dir()).unwrap_or(false) {
-        "便携（EXE 同目录）"
+        "storage.portable"
     } else {
-        "用户目录（%APPDATA%）"
+        "storage.appdata"
     }
 }
 
@@ -319,7 +340,10 @@ fn migrate_from_appdata() {
                     let _ = std::fs::create_dir_all(dst.join(e.file_name()));
                     if let Ok(files) = std::fs::read_dir(e.path()) {
                         for f in files.flatten() {
-                            let _ = std::fs::copy(f.path(), dst.join(e.file_name()).join(f.file_name()));
+                            let _ = std::fs::copy(
+                                f.path(),
+                                dst.join(e.file_name()).join(f.file_name()),
+                            );
                         }
                     }
                 }
@@ -377,8 +401,10 @@ pub fn save(cfg: &Config) -> Result<(), String> {
         let _ = std::fs::copy(&path, path.with_extension("json.bak"));
     }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("写入配置失败：{e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("保存配置失败：{e}"))?;
+    std::fs::write(&tmp, text)
+        .map_err(|e| crate::i18n::tf("error.write_config", &[("error", &e.to_string())]))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| crate::i18n::tf("error.save_config", &[("error", &e.to_string())]))?;
     Ok(())
 }
 
@@ -515,7 +541,9 @@ mod win_crypt {
 pub fn redact(line: &str) -> String {
     static EMAIL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static TOKEN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let email = EMAIL.get_or_init(|| regex::Regex::new(r"(?i)([a-z0-9._%+\-])[a-z0-9._%+\-]*@([a-z0-9.\-]+)").unwrap());
+    let email = EMAIL.get_or_init(|| {
+        regex::Regex::new(r"(?i)([a-z0-9._%+\-])[a-z0-9._%+\-]*@([a-z0-9.\-]+)").unwrap()
+    });
     let token = TOKEN.get_or_init(|| {
         regex::Regex::new(r"eyJ[A-Za-z0-9_\-\.=]{20,}|[A-Za-z0-9+/]{40,}={0,2}").unwrap()
     });
@@ -527,7 +555,9 @@ pub fn redact(line: &str) -> String {
 
 pub fn logs_prune() {
     let dir = log_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
         .flatten()
         .filter_map(|e| {
@@ -600,6 +630,14 @@ mod tests {
         let out = redact(line);
         assert!(!out.contains("alice@example.com"));
         assert!(!out.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9abc"));
+    }
+
+    #[test]
+    fn old_config_without_language_defaults_to_auto() {
+        let old: Config =
+            serde_json::from_str(r#"{"version":2,"ui":{"theme":"light"},"profiles":[]}"#).unwrap();
+        assert_eq!(old.ui.language, "auto");
+        assert_eq!(old.ui.theme, "light");
     }
 
     #[test]

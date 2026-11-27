@@ -1,6 +1,6 @@
 [package]
 name = "tunnel-panel"
-version = "2.1.1"
+version = "2.2.0"
 edition = "2021"
 description = "Cloudflare Tunnel Windows 控制面板（调用官方 cloudflared.exe）"
 
@@ -21,6 +21,7 @@ ureq = { version = "2", optional = true, default-features = false, features = ["
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", optional = true, features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_System_Console",

@@ -28,9 +28,8 @@ pub fn parse_log_line(raw: &str) -> Option<LogLine> {
 /// 从任意文本（含 ASCII 框线）中提取 Quick Tunnel 公网地址。
 pub fn extract_quick_url(text: &str) -> Option<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com").unwrap()
-    });
+    let re =
+        RE.get_or_init(|| Regex::new(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com").unwrap());
     re.find(text).map(|m| m.as_str().to_string())
 }
 
@@ -92,9 +91,7 @@ pub fn parse_metrics(text: &str) -> Metrics {
         match name {
             "cloudflared_tunnel_ha_connections" => m.ha_connections = v as u64,
             "cloudflared_tunnel_total_requests" => m.total_requests = v as u64,
-            "cloudflared_tunnel_concurrent_requests_per_tunnel" => {
-                m.concurrent_requests = v as u64
-            }
+            "cloudflared_tunnel_concurrent_requests_per_tunnel" => m.concurrent_requests = v as u64,
             "cloudflared_tunnel_request_errors" => m.request_errors = v as u64,
             _ => {}
         }
@@ -212,14 +209,19 @@ pub fn supports_allowed_mail(v: Option<Version>) -> bool {
 /// 解析 `sc query cloudflared` 的状态行。
 pub fn parse_service_state(text: &str) -> Option<String> {
     for line in text.lines() {
-        if let Some((_, v)) = line.trim().split_once(':') {
-            let v = v.trim();
-            if v.chars().all(|c| c.is_ascii_uppercase() || c == '_')
-                && !v.is_empty()
-                && matches!(v, "RUNNING" | "STOPPED" | "START_PENDING" | "STOP_PENDING")
-            {
-                return Some(v.to_string());
-            }
+        let Some((key, value)) = line.trim().split_once(':') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("STATE") {
+            continue;
+        }
+        // `sc query` 输出形如 `STATE : 4  RUNNING`，状态是最后一个词。
+        let state = value.split_whitespace().last().unwrap_or_default();
+        if matches!(
+            state,
+            "RUNNING" | "STOPPED" | "START_PENDING" | "STOP_PENDING"
+        ) {
+            return Some(state.to_string());
         }
     }
     None
@@ -349,5 +351,7 @@ office tunnel   9a1c7d2e-1111-2222-3333-444455556666 2025-02-03 09:30:00  -\n";
     fn service_state_parse() {
         let out = "SERVICE_NAME: cloudflared\n        TYPE               : 10  WIN32_OWN_PROCESS\n        STATE              : 4  RUNNING\n";
         assert_eq!(parse_service_state(out).as_deref(), Some("RUNNING"));
+        let stopped = "STATE : 1  STOPPED";
+        assert_eq!(parse_service_state(stopped).as_deref(), Some("STOPPED"));
     }
 }

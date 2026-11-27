@@ -4,7 +4,7 @@ use eframe::egui;
 
 const SUBSET: &[u8] = include_bytes!("../assets/ui-subset.otf");
 
-pub fn install(ctx: &egui::Context) {
+pub fn install(ctx: &egui::Context, lang: &str) {
     let mut fonts = egui::FontDefinitions::default();
 
     let (bytes, index, name) = match load_system_font() {
@@ -16,8 +16,13 @@ pub fn install(ctx: &egui::Context) {
     data.index = index;
     fonts.font_data.insert(name.to_owned(), data.into());
 
-    if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        f.insert(0, name.to_owned());
+    // 中文把 CJK 放最前；英文保留 egui 默认拉丁字体优先，CJK 只作为缺字兜底。
+    if lang == "zh-CN" {
+        if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            f.insert(0, name.to_owned());
+        }
+    } else if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        f.push(name.to_owned());
     }
     if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
         f.push(name.to_owned());

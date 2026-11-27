@@ -12,6 +12,8 @@ pub enum TrayAction {
 }
 
 static SENDER: OnceLock<Mutex<Option<Sender<TrayAction>>>> = OnceLock::new();
+#[cfg(windows)]
+static TRAY_HWND: OnceLock<isize> = OnceLock::new();
 
 #[cfg(windows)]
 pub fn spawn(tx: Sender<TrayAction>) {
@@ -62,6 +64,7 @@ unsafe fn run_message_loop() {
     if hwnd.is_null() {
         return;
     }
+    let _ = TRAY_HWND.set(hwnd as isize);
 
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -73,7 +76,7 @@ unsafe fn run_message_loop() {
     if nid.hIcon.is_null() {
         nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION as *const u16);
     }
-    fill_tip(&mut nid.szTip, "Cloudflare 隧道控制面板");
+    fill_tip(&mut nid.szTip, &crate::i18n::t("tray.tooltip"));
     Shell_NotifyIconW(NIM_ADD, &nid);
 
     let mut msg: MSG = std::mem::zeroed();
@@ -128,7 +131,6 @@ unsafe extern "system" fn wndproc(
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIM_DELETE, NOTIFYICONDATAW};
-    use windows_sys::Win32::UI::Shell::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     match msg {
@@ -158,22 +160,44 @@ unsafe extern "system" fn wndproc(
 }
 
 #[cfg(windows)]
+pub fn set_tooltip(text: &str) {
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_TIP, NIM_MODIFY, NOTIFYICONDATAW};
+    let Some(&hwnd) = TRAY_HWND.get() else { return };
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd as *mut _;
+    nid.uID = 1;
+    nid.uFlags = NIF_TIP;
+    fill_tip(&mut nid.szTip, text);
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_tooltip(_text: &str) {}
+
+#[cfg(windows)]
 unsafe fn show_menu(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::Shell::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     let menu = CreatePopupMenu();
     let items = [
-        (ID_SHOW, "显示主界面"),
-        (ID_START, "启动上次隧道"),
-        (ID_STOP, "停止隧道"),
+        (ID_SHOW, crate::i18n::t("tray.show")),
+        (ID_START, crate::i18n::t("tray.start_last")),
+        (ID_STOP, crate::i18n::t("tray.stop")),
     ];
     for (id, text) in items {
-        AppendMenuW(menu, MF_STRING, id as usize, to_wide(text).as_ptr());
+        AppendMenuW(menu, MF_STRING, id as usize, to_wide(&text).as_ptr());
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-    AppendMenuW(menu, MF_STRING, ID_EXIT as usize, to_wide("退出").as_ptr());
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        ID_EXIT as usize,
+        to_wide(&crate::i18n::t("tray.exit")).as_ptr(),
+    );
 
     let mut pt: POINT = std::mem::zeroed();
     GetCursorPos(&mut pt);

@@ -1,6 +1,8 @@
 # Cloudflare Tunnel 控制面板
 
-一个面向 Windows 的 Cloudflare Tunnel 图形面板：调用 Cloudflare 官方 `cloudflared.exe`，把快速隧道、Token 命名隧道和本地托管隧道的常用操作收进一个约 6 MB 的单文件 EXE。
+**简体中文** | [English](README.en.md)
+
+一个面向 Windows 的 Cloudflare Tunnel 图形面板：调用 Cloudflare 官方 `cloudflared.exe`，把快速隧道、Token 命名隧道和本地托管隧道的常用操作收进一个约 6 MB 的单文件 EXE，界面支持简体中文与 English。
 
 [![Release](https://img.shields.io/github/v/release/loongsg/cf-tunnel-gui?label=release&color=orange)](https://github.com/loongsg/cf-tunnel-gui/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -18,6 +20,12 @@
 | 入口规则（ingress） | 关于页 |
 | --- | --- |
 | ![入口规则](docs/screenshots/ingress.png) | ![关于页](docs/screenshots/about.png) |
+
+英文界面：
+
+| Main window | Settings |
+| --- | --- |
+| ![English main](docs/screenshots/en/main-dark.png) | ![English settings](docs/screenshots/en/settings.png) |
 
 <details>
 <summary>查看浅色主题</summary>
@@ -49,6 +57,8 @@
 
 **界面与安全**
 
+- 简体中文 / English 共用同一个 EXE；侧栏左上角版本号左侧有地球图标语言按钮，点击直接中英切换，箭头菜单可选「跟随系统 / System」。
+- 语言切换立即刷新窗口标题、托盘提示和界面，不停止正在运行的隧道；选择写入 `config.json`，重启后保持。
 - 默认深色主题，支持明/暗/跟随系统；公网地址一键复制/打开、二维码、单实例运行。
 - 日志按配置/级别过滤、搜索、暂停滚动、导出；默认对邮箱和 Token 脱敏。
 - 删除配置、删除 ingress 规则、删除远程隧道、清空日志、卸载服务、运行中退出都有二次确认。
@@ -67,7 +77,7 @@
 
 ## 快速开始
 
-1. 到 [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest) 下载 [`CloudflareTunnelPanel-v2.1.1.exe`](https://github.com/loongsg/cf-tunnel-gui/releases/latest/download/CloudflareTunnelPanel-v2.1.1.exe)。
+1. 到 [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest) 下载 [`CloudflareTunnelPanel-v2.2.0.exe`](https://github.com/loongsg/cf-tunnel-gui/releases/latest/download/CloudflareTunnelPanel-v2.2.0.exe)。
 2. 把 EXE 放到一个可写目录，例如 `D:\CloudflareTunnelPanel\`。
 3. 准备 `cloudflared.exe`：在「设置 → cloudflared 运行文件」点「一键下载官方 cloudflared」，或按下一节手动下载，也可以点「选择…」指定已有文件。
 4. 选择模式、填写参数，点右上角「启动隧道」。
@@ -97,6 +107,15 @@ Invoke-WebRequest `
 下载后建议在官方 Release 页面核对发布方提供的校验信息。把文件改名为 `cloudflared.exe` 放在面板 EXE 同目录，程序会自动识别；也可以在设置页手动选择路径。
 
 > 面板按 `cloudflared version` 的输出解析版本，当前 2026.11.2 已实测兼容。若未来版本改变输出格式，面板会提示无法识别，但仍可尝试启动。
+
+## 语言切换
+
+- 位置：侧栏左上角，版本号左侧。
+- 主按钮：地球图标 + 当前语言（`中文` / `EN`），点击在中英之间一键切换。
+- 箭头菜单：跟随系统、简体中文、English；以后新增语言会追加到同一菜单。
+- `auto` 读取 Windows 用户区域设置；不支持的语言回退英语。`zh-Hant` / `zh-TW` / `zh-HK` 暂不映射简体，先回退英语。
+- 语言包编译期嵌入 EXE，不产生额外文件；`config.json` 的 `ui.language` 取值为 `auto | zh-CN | en-US`。
+- 扩展新语言的步骤见 [docs/i18n.md](docs/i18n.md)。
 
 ## 三种模式
 
@@ -184,9 +203,26 @@ sudo apt-get install mingw-w64
 
 产物在 `target/x86_64-pc-windows-gnu/release/tunnel-panel.exe`。
 
+检查语言包 key、占位符和硬编码中文：
+
+```bash
+python3 scripts/check-i18n.py
+```
+
 > 仓库只保留 1.6 MB 的中文字体子集 `assets/ui-subset.otf`，不包含 16 MB 的全量 Noto Sans SC。若需重新生成子集，下载全量字体后用 `fontTools` 的 `pyftsubset` 按界面用字重新裁剪即可。
 
 ## 版本更新
+
+### v2.2.0
+
+- 新增简体中文 / English 双语界面，仍为单文件 EXE。
+- 侧栏左上角新增地球图标语言按钮，位于版本号左侧；主按钮一键中英切换，箭头菜单支持跟随系统或指定语言。
+- 切换语言即时更新界面、窗口标题和托盘提示，不重启正在运行的隧道。
+- 语言选择写入 `config.json`；旧配置没有 `language` 字段时按 `auto` 加载。
+- 新增 `README.en.md`、`docs/i18n.md`、`scripts/check-i18n.py` 和英文界面截图。
+- 版本资源更新为 2.2.0.0。
+
+完整说明见 [Release v2.2.0](https://github.com/loongsg/cf-tunnel-gui/releases/tag/v2.2.0)。
 
 ### v2.1.1
 
@@ -202,6 +238,7 @@ sudo apt-get install mingw-w64
 
 - 发布版在 Linux/Wine 下完成了启动、主题切换、配置落盘、便携目录、双实例并行和重命名的验证；Windows 原生托盘、UAC、服务、DPAPI 跨用户、高 DPI 多屏尚未在实机回归。
 - Wine 没有 Windows DNS 解析，真实隧道连通性需在 Windows 上验证。
+- 当前只提供简体中文和英语；繁体中文、日语、韩语、俄语、阿拉伯语尚未提供语言包/RTL 布局。
 - 本地托管模式依赖 Cloudflare 账号与域名权限，未登录时只能使用快速隧道。
 
 ## 许可证

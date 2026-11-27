@@ -50,7 +50,9 @@ impl Cloudflared {
             return;
         }
         let mut cmd = Command::new(self.path.trim());
-        cmd.arg("--version").stdin(Stdio::null()).stderr(Stdio::null());
+        cmd.arg("--version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
         hide_window(&mut cmd);
         if let Ok(out) = cmd.output() {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -63,7 +65,7 @@ impl Cloudflared {
 
     pub fn version_text(&self) -> String {
         if self.raw_version.is_empty() {
-            "未知版本".into()
+            crate::i18n::t("cloudflared.unknown_version")
         } else {
             self.raw_version
                 .replace("cloudflared version", "")
@@ -81,7 +83,11 @@ pub fn detect_exe() -> Option<String> {
             candidates.push(dir.join("bin").join("cloudflared.exe"));
         }
     }
-    candidates.push(crate::config::config_dir().join("bin").join("cloudflared.exe"));
+    candidates.push(
+        crate::config::config_dir()
+            .join("bin")
+            .join("cloudflared.exe"),
+    );
     candidates.push(PathBuf::from("cloudflared.exe"));
     #[cfg(windows)]
     {
@@ -162,7 +168,11 @@ pub fn advanced_args(adv: &Advanced) -> Vec<String> {
 }
 
 /// 构造运行命令参数（不含 exe 路径）。
-pub fn build_run_args(p: &Profile, metrics: &str, local_config: Option<&Path>) -> Result<Vec<String>, String> {
+pub fn build_run_args(
+    p: &Profile,
+    metrics: &str,
+    local_config: Option<&Path>,
+) -> Result<Vec<String>, String> {
     let mut args: Vec<String> = vec![
         "tunnel".into(),
         "--no-autoupdate".into(),
@@ -172,16 +182,16 @@ pub fn build_run_args(p: &Profile, metrics: &str, local_config: Option<&Path>) -
     match p.mode.as_str() {
         "token" => {
             let token = crate::config::open(&p.token_enc)
-                .ok_or("令牌未保存或无法解密，请重新粘贴隧道令牌")?;
+                .ok_or_else(|| crate::i18n::t("error.token_missing"))?;
             args.push("run".into());
             args.push("--token".into());
             args.push(token);
         }
         "local" => {
             if p.local.tunnel_name.trim().is_empty() {
-                return Err("请先选择或创建一条命名隧道".into());
+                return Err(crate::i18n::t("error.named_tunnel_missing"));
             }
-            let cfg = local_config.ok_or("本地配置文件尚未生成")?;
+            let cfg = local_config.ok_or_else(|| crate::i18n::t("error.local_config_missing"))?;
             args.push("--config".into());
             args.push(cfg.to_string_lossy().into_owned());
             args.push("run".into());
@@ -189,7 +199,7 @@ pub fn build_run_args(p: &Profile, metrics: &str, local_config: Option<&Path>) -
         }
         _ => {
             let target = core::normalize_target(&p.quick.target)
-                .ok_or("本地服务地址格式不对：可填端口号（如 8000）或完整地址")?;
+                .ok_or_else(|| crate::i18n::t("error.target_invalid"))?;
             args.push("--url".into());
             args.push(target);
         }
@@ -233,13 +243,20 @@ pub fn run_capture(exe: &str, args: &[String], envs: &[(&str, String)]) -> Resul
         cmd.env(k, v);
     }
     hide_window(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("启动 cloudflared 失败：{e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| crate::i18n::tf("error.spawn_cloudflared", &[("error", &e.to_string())]))?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     if out.status.success() {
         Ok(text)
     } else {
-        Err(nonempty(text).unwrap_or_else(|| format!("命令失败（退出码 {:?}）", out.status.code())))
+        Err(nonempty(text).unwrap_or_else(|| {
+            crate::i18n::tf(
+                "error.command_failed",
+                &[("code", &format!("{:?}", out.status.code()))],
+            )
+        }))
     }
 }
 
@@ -253,18 +270,16 @@ fn nonempty(text: String) -> Option<String> {
 }
 
 /// 逐行读取子进程输出（用于 login 这类需要实时展示 URL 的命令）。
-pub fn spawn_streaming(
-    exe: &str,
-    args: &[String],
-    tx: Sender<String>,
-) -> Result<Child, String> {
+pub fn spawn_streaming(exe: &str, args: &[String], tx: Sender<String>) -> Result<Child, String> {
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     hide_window(&mut cmd);
-    let mut child = cmd.spawn().map_err(|e| format!("启动 cloudflared 失败：{e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| crate::i18n::tf("error.spawn_cloudflared", &[("error", &e.to_string())]))?;
 
     if let Some(stdout) = child.stdout.take() {
         let tx = tx.clone();
@@ -284,7 +299,10 @@ pub fn spawn_streaming(
     Ok(child)
 }
 
-pub fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Result<std::process::ExitStatus, String> {
+pub fn wait_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, String> {
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -292,7 +310,7 @@ pub fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Result<std::pr
             Ok(None) => {
                 if start.elapsed() > timeout {
                     let _ = child.kill();
-                    return Err("命令执行超时".into());
+                    return Err(crate::i18n::t("error.command_timeout"));
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -326,7 +344,12 @@ pub fn route_args(name: &str, hostname: &str) -> Vec<String> {
 }
 
 pub fn delete_args(name: &str) -> Vec<String> {
-    vec!["tunnel".into(), "delete".into(), "-f".into(), name.trim().into()]
+    vec![
+        "tunnel".into(),
+        "delete".into(),
+        "-f".into(),
+        name.trim().into(),
+    ]
 }
 
 pub fn ingress_validate_args(path: &Path) -> Vec<String> {
@@ -352,14 +375,23 @@ pub fn write_local_config(profile: &Profile, tunnel_id: &str, path: &Path) -> Re
     let creds = credentials_path(tunnel_id);
     let mut yaml = String::new();
     yaml.push_str(&format!("tunnel: {}\n", yaml_scalar(&name)));
-    yaml.push_str(&format!("credentials-file: {}\n", yaml_scalar(&creds.to_string_lossy())));
+    yaml.push_str(&format!(
+        "credentials-file: {}\n",
+        yaml_scalar(&creds.to_string_lossy())
+    ));
     yaml.push_str("ingress:\n");
     for row in &profile.local.ingress {
         if row.hostname.trim().is_empty() || row.service.trim().is_empty() {
             continue;
         }
-        yaml.push_str(&format!("  - hostname: {}\n", yaml_scalar(row.hostname.trim())));
-        yaml.push_str(&format!("    service: {}\n", yaml_scalar(row.service.trim())));
+        yaml.push_str(&format!(
+            "  - hostname: {}\n",
+            yaml_scalar(row.hostname.trim())
+        ));
+        yaml.push_str(&format!(
+            "    service: {}\n",
+            yaml_scalar(row.service.trim())
+        ));
         if row.no_tls_verify || !row.http_host_header.trim().is_empty() {
             yaml.push_str("    originRequest:\n");
             if row.no_tls_verify {
@@ -375,8 +407,10 @@ pub fn write_local_config(profile: &Profile, tunnel_id: &str, path: &Path) -> Re
     }
     yaml.push_str("  - service: http_status:404\n");
     let tmp = path.with_extension("yml.tmp");
-    std::fs::write(&tmp, &yaml).map_err(|e| format!("写入配置失败：{e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("保存配置失败：{e}"))?;
+    std::fs::write(&tmp, &yaml)
+        .map_err(|e| crate::i18n::tf("error.write_config", &[("error", &e.to_string())]))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|e| crate::i18n::tf("error.save_config", &[("error", &e.to_string())]))?;
     Ok(())
 }
 
@@ -385,7 +419,9 @@ fn yaml_scalar(s: &str) -> String {
 }
 
 pub fn profile_dir(profile_id: &str) -> PathBuf {
-    crate::config::config_dir().join("profiles").join(profile_id)
+    crate::config::config_dir()
+        .join("profiles")
+        .join(profile_id)
 }
 
 // ---------- 下载与版本 ----------
@@ -401,7 +437,10 @@ pub fn latest_release() -> Result<DownloadInfo, String> {
         .timeout(Duration::from_secs(10))
         .user_agent("tunnel-panel/2.0")
         .build();
-    let resp = agent.get(RELEASE_API).call().map_err(|e| format!("查询最新版本失败：{e}"))?;
+    let resp = agent
+        .get(RELEASE_API)
+        .call()
+        .map_err(|e| crate::i18n::tf("error.release_query", &[("error", &e.to_string())]))?;
     let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
     let tag = v
         .get("tag_name")
@@ -441,7 +480,10 @@ pub fn download(
         .timeout(Duration::from_secs(30))
         .user_agent("tunnel-panel/2.0")
         .build();
-    let resp = agent.get(&info.url).call().map_err(|e| format!("下载失败：{e}"))?;
+    let resp = agent
+        .get(&info.url)
+        .call()
+        .map_err(|e| crate::i18n::tf("error.download", &[("error", &e.to_string())]))?;
     let total = resp
         .header("Content-Length")
         .and_then(|s| s.parse::<u64>().ok());
@@ -451,15 +493,19 @@ pub fn download(
     }
     let tmp = dest.with_extension("exe.tmp");
     {
-        let mut file = std::fs::File::create(&tmp).map_err(|e| format!("创建文件失败：{e}"))?;
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| crate::i18n::tf("error.create_file", &[("error", &e.to_string())]))?;
         let mut buf = vec![0u8; 64 * 1024];
         let mut written = 0u64;
         loop {
-            let n = reader.read(&mut buf).map_err(|e| format!("读取下载流失败：{e}"))?;
+            let n = reader.read(&mut buf).map_err(|e| {
+                crate::i18n::tf("error.read_download", &[("error", &e.to_string())])
+            })?;
             if n == 0 {
                 break;
             }
-            file.write_all(&buf[..n]).map_err(|e| format!("写入失败：{e}"))?;
+            file.write_all(&buf[..n])
+                .map_err(|e| crate::i18n::tf("error.write_file", &[("error", &e.to_string())]))?;
             written += n as u64;
             progress(written, total);
         }
@@ -470,18 +516,49 @@ pub fn download(
         let actual = format!("{:x}", Sha256::digest(&bytes));
         if !actual.eq_ignore_ascii_case(expected) {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!(
-                "校验失败：官方摘要 {expected}，下载结果 {actual}"
+            return Err(crate::i18n::tf(
+                "error.checksum_mismatch",
+                &[("expected", expected), ("actual", &actual)],
             ));
         }
     }
-    std::fs::rename(&tmp, dest).map_err(|e| format!("替换文件失败：{e}"))?;
+    std::fs::rename(&tmp, dest)
+        .map_err(|e| crate::i18n::tf("error.replace_file", &[("error", &e.to_string())]))?;
     Ok(())
 }
 
 // ---------- Windows 服务 ----------
 
-pub fn service_status() -> String {
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServiceStatus {
+    NotInstalled,
+    Running,
+    Stopped,
+    Other(String),
+    Unknown,
+    Unsupported,
+}
+
+impl ServiceStatus {
+    pub fn is_running(&self) -> bool {
+        matches!(self, ServiceStatus::Running)
+    }
+    pub fn is_not_installed(&self) -> bool {
+        matches!(self, ServiceStatus::NotInstalled)
+    }
+    pub fn label(&self) -> String {
+        match self {
+            ServiceStatus::NotInstalled => crate::i18n::t("service.not_installed"),
+            ServiceStatus::Running => crate::i18n::t("service.running"),
+            ServiceStatus::Stopped => crate::i18n::t("service.stopped"),
+            ServiceStatus::Other(state) => crate::i18n::tf("service.other", &[("state", state)]),
+            ServiceStatus::Unknown => crate::i18n::t("service.unknown"),
+            ServiceStatus::Unsupported => crate::i18n::t("service.unsupported"),
+        }
+    }
+}
+
+pub fn service_status() -> ServiceStatus {
     #[cfg(windows)]
     {
         let mut cmd = Command::new("sc");
@@ -491,20 +568,20 @@ pub fn service_status() -> String {
             let text = String::from_utf8_lossy(&out.stdout);
             if let Some(state) = core::parse_service_state(&text) {
                 return match state.as_str() {
-                    "RUNNING" => "已安装 · 运行中".into(),
-                    "STOPPED" => "已安装 · 已停止".into(),
-                    _ => format!("已安装 · {state}"),
+                    "RUNNING" => ServiceStatus::Running,
+                    "STOPPED" => ServiceStatus::Stopped,
+                    other => ServiceStatus::Other(other.to_string()),
                 };
             }
             let err = String::from_utf8_lossy(&out.stderr);
             if err.contains("1060") {
-                return "未安装".into();
+                return ServiceStatus::NotInstalled;
             }
         }
-        "未知".into()
+        ServiceStatus::Unknown
     }
     #[cfg(not(windows))]
     {
-        "仅 Windows 支持".into()
+        ServiceStatus::Unsupported
     }
 }

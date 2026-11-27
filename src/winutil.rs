@@ -2,8 +2,6 @@
 
 use std::sync::{Mutex, OnceLock};
 
-pub const WINDOW_TITLE: &str = "Cloudflare 隧道控制面板";
-
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
@@ -28,9 +26,7 @@ pub fn already_running() -> bool {
             return false;
         }
         if windows_sys::Win32::Foundation::GetLastError() == ERROR_ALREADY_EXISTS {
-            let title = wide(WINDOW_TITLE);
-            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-            if !hwnd.is_null() {
+            if let Some(hwnd) = find_main_window() {
                 ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
             }
@@ -49,14 +45,31 @@ pub fn already_running() -> bool {
 #[cfg(windows)]
 pub fn show_main_window() {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    let title = wide(WINDOW_TITLE);
     unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if !hwnd.is_null() {
+        if let Some(hwnd) = find_main_window() {
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
         }
     }
+}
+
+/// 单实例查找必须覆盖所有已注册语言标题，不能写死中文。
+#[cfg(windows)]
+fn find_main_window() -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    for title in crate::i18n::all_window_titles() {
+        let wide_title = wide(&title);
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), wide_title.as_ptr()) };
+        if !hwnd_is_null(hwnd) {
+            return Some(hwnd);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn hwnd_is_null(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    hwnd.is_null()
 }
 
 #[cfg(not(windows))]
@@ -148,15 +161,8 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     let value = wide(RUN_VALUE);
     unsafe {
         let mut hkey: HKEY = std::ptr::null_mut();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &mut hkey,
-        ) != 0
-        {
-            return Err("无法打开注册表 Run 键".into());
+        if RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) != 0 {
+            return Err(crate::i18n::t("error.registry_open"));
         }
         let rc = if enabled {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -175,7 +181,10 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         };
         let _ = RegCloseKey(hkey);
         if rc != 0 && rc != 2 {
-            return Err(format!("写入注册表失败（错误码 {rc}）"));
+            return Err(crate::i18n::tf(
+                "error.registry_write",
+                &[("code", &rc.to_string())],
+            ));
         }
         Ok(())
     }
@@ -183,7 +192,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 
 #[cfg(not(windows))]
 pub fn set_autostart(_enabled: bool) -> Result<(), String> {
-    Err("仅 Windows 支持".into())
+    Err(crate::i18n::t("error.windows_only"))
 }
 
 // ---------- 服务安装（提权） ----------
@@ -204,21 +213,17 @@ pub fn service_helper_if_requested() -> Option<i32> {
     let result_file = std::env::var("CFP_RESULT_FILE").unwrap_or_default();
 
     let result = if cf.trim().is_empty() {
-        Err("未指定 cloudflared 路径".to_string())
+        Err(crate::i18n::t("error.cloudflared_path_missing"))
     } else if install {
         if token.trim().is_empty() {
-            Err("未提供隧道令牌".into())
+            Err(crate::i18n::t("error.token_missing"))
         } else {
-            crate::cloudflared::run_capture(
-                &cf,
-                &["service".into(), "install".into(), token],
-                &[],
-            )
-            .map(|_| "服务安装成功".to_string())
+            crate::cloudflared::run_capture(&cf, &["service".into(), "install".into(), token], &[])
+                .map(|_| crate::i18n::t("service.install_success"))
         }
     } else {
         crate::cloudflared::run_capture(&cf, &["service".into(), "uninstall".into()], &[])
-            .map(|_| "服务已卸载".to_string())
+            .map(|_| crate::i18n::t("service.uninstall_success"))
     };
 
     let payload = match &result {
@@ -270,9 +275,9 @@ pub fn elevate_service(install: bool, cloudflared: &str, token: &str) -> Result<
     };
     std::env::remove_var("CFP_TUNNEL_TOKEN");
     if (rc as isize) <= 32 {
-        return Err(format!(
-            "提权被取消或失败（ShellExecute 返回 {}）",
-            rc as isize
+        return Err(crate::i18n::tf(
+            "error.elevate_failed",
+            &[("code", &(rc as isize).to_string())],
         ));
     }
 
@@ -281,10 +286,11 @@ pub fn elevate_service(install: bool, cloudflared: &str, token: &str) -> Result<
         if let Ok(text) = std::fs::read_to_string(&result_file) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                 let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+                let unknown = crate::i18n::t("error.unknown_result");
                 let msg = v
                     .get("message")
                     .and_then(|m| m.as_str())
-                    .unwrap_or("未知结果")
+                    .unwrap_or(&unknown)
                     .to_string();
                 let _ = std::fs::remove_file(&result_file);
                 return if ok { Ok(msg) } else { Err(msg) };
@@ -292,10 +298,10 @@ pub fn elevate_service(install: bool, cloudflared: &str, token: &str) -> Result<
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    Err("等待服务安装结果超时（可能仍在后台执行，请稍后刷新状态）".into())
+    Err(crate::i18n::t("error.service_timeout"))
 }
 
 #[cfg(not(windows))]
 pub fn elevate_service(_install: bool, _cloudflared: &str, _token: &str) -> Result<String, String> {
-    Err("仅 Windows 支持".into())
+    Err(crate::i18n::t("error.windows_only"))
 }
