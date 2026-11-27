@@ -18,6 +18,8 @@ pub struct Palette {
     pub muted: Color32,
     pub border: Color32,
     pub input: Color32,
+    /// 复选框、输入框等控件边框，需比卡片边框更明显。
+    pub control_border: Color32,
     /// 放在橙色按钮上的文字颜色。
     pub on_accent: Color32,
     pub success: Color32,
@@ -37,6 +39,7 @@ pub fn palette(dark: bool) -> Palette {
             muted: Color32::from_rgb(0x9A, 0xA0, 0xA6),
             border: Color32::from_rgb(0x2C, 0x30, 0x36),
             input: Color32::from_rgb(0x1B, 0x1E, 0x22),
+            control_border: Color32::from_rgb(0x5A, 0x63, 0x70),
             on_accent: Color32::from_rgb(0x14, 0x16, 0x18),
             success: Color32::from_rgb(0x4A, 0xDE, 0x80),
             warn: Color32::from_rgb(0xFB, 0xBF, 0x24),
@@ -53,6 +56,7 @@ pub fn palette(dark: bool) -> Palette {
             muted: Color32::from_rgb(0x5E, 0x66, 0x73),
             border: Color32::from_rgb(0xD8, 0xDD, 0xE4),
             input: Color32::from_rgb(0xF6, 0xF7, 0xF9),
+            control_border: Color32::from_rgb(0x9A, 0xA5, 0xB1),
             on_accent: Color32::from_rgb(0x1B, 0x14, 0x08),
             success: Color32::from_rgb(0x15, 0x80, 0x3D),
             warn: Color32::from_rgb(0x92, 0x40, 0x0E),
@@ -91,12 +95,13 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
     v.widgets.noninteractive.corner_radius = CornerRadius::same(10);
     v.widgets.inactive.bg_fill = if dark {
-        Color32::from_rgb(0x2A, 0x2E, 0x34)
+        Color32::from_rgb(0x30, 0x35, 0x3C)
     } else {
         Color32::from_rgb(0xE9, 0xEC, 0xF0)
     };
     v.widgets.inactive.weak_bg_fill = v.widgets.inactive.bg_fill;
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.4_f32, p.control_border);
     v.widgets.inactive.corner_radius = CornerRadius::same(8);
     v.widgets.hovered.bg_fill = if dark {
         Color32::from_rgb(0x34, 0x39, 0x40)
@@ -105,6 +110,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     };
     v.widgets.hovered.weak_bg_fill = v.widgets.hovered.bg_fill;
     v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.6_f32, p.control_border);
     v.widgets.hovered.corner_radius = CornerRadius::same(8);
     v.widgets.active.bg_fill = if dark {
         Color32::from_rgb(0x3C, 0x42, 0x4A)
@@ -113,10 +119,12 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     };
     v.widgets.active.weak_bg_fill = v.widgets.active.bg_fill;
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text);
+    v.widgets.active.bg_stroke = Stroke::new(1.6_f32, p.control_border);
     v.widgets.active.corner_radius = CornerRadius::same(8);
     v.widgets.open.bg_fill = v.widgets.hovered.bg_fill;
     v.widgets.open.weak_bg_fill = v.widgets.hovered.weak_bg_fill;
     v.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text);
+    v.widgets.open.bg_stroke = Stroke::new(1.4_f32, p.control_border);
     v.text_edit_bg_color = Some(p.input);
 
     let mut style = (*ctx.style()).clone();
@@ -136,6 +144,69 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     ctx.set_style(style);
     // 主题切换发生在帧中途，当前帧的部分控件仍持有旧 Style；请求下一帧，避免残留一帧的错色。
     ctx.request_repaint();
+}
+
+/// 高对比度复选框：自绘 18px 方框，避免 egui 默认 Checkbox 在深色卡片上只剩一圈暗边。
+pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Response {
+    let p = palette(ui.ctx().style().visuals.dark_mode);
+    let enabled = ui.is_enabled();
+    let font = egui::FontId::proportional(14.0);
+    let galley = if label.is_empty() {
+        None
+    } else {
+        Some(ui.painter().layout_no_wrap(label.to_owned(), font.clone(), p.text))
+    };
+    let gap = if galley.is_some() { 7.0 } else { 0.0 };
+    let text_w = galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
+    let height = 22.0;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(18.0 + gap + text_w, height),
+        egui::Sense::click(),
+    );
+    if response.clicked() && enabled {
+        *checked = !*checked;
+    }
+    let visuals = if !enabled {
+        p.muted.gamma_multiply(0.7)
+    } else if response.hovered() {
+        ACCENT
+    } else {
+        p.control_border
+    };
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.min.x, rect.center().y - 9.0),
+        egui::vec2(18.0, 18.0),
+    );
+    let fill = if *checked { ACCENT } else { p.input };
+    if *checked && enabled {
+        ui.painter().rect_filled(box_rect, CornerRadius::same(4), fill);
+        let stroke = Stroke::new(2.0_f32, p.on_accent);
+        let c = box_rect.center();
+        ui.painter().line_segment(
+            [egui::pos2(box_rect.left() + 4.0, c.y), egui::pos2(c.x - 1.0, box_rect.bottom() - 4.0)],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [egui::pos2(c.x - 1.0, box_rect.bottom() - 4.0), egui::pos2(box_rect.right() - 3.0, box_rect.top() + 4.0)],
+            stroke,
+        );
+    } else {
+        ui.painter().rect_filled(box_rect, CornerRadius::same(4), fill);
+    }
+    ui.painter().rect_stroke(
+        box_rect,
+        CornerRadius::same(4),
+        Stroke::new(if response.hovered() { 2.0 } else { 1.6 }, visuals),
+        egui::StrokeKind::Inside,
+    );
+    if let Some(g) = galley {
+        ui.painter().galley(
+            egui::pos2(rect.min.x + 18.0 + gap, rect.center().y - g.size().y / 2.0),
+            g,
+            p.text,
+        );
+    }
+    response
 }
 
 pub fn success(dark: bool) -> Color32 {

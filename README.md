@@ -14,9 +14,17 @@
 
 ![深色主界面](docs/screenshots/main-dark.png)
 
-设置页：
+深色设置页（默认主题）：
 
-![设置页](docs/screenshots/settings-light.png)
+![深色设置页](docs/screenshots/settings-dark.png)
+
+入口规则（ingress）：
+
+![入口规则](docs/screenshots/ingress.png)
+
+关于页：
+
+![关于页](docs/screenshots/about.png)
 
 ## 功能
 
@@ -31,11 +39,13 @@
 - **托盘与启动项**：关闭可最小化到托盘；支持开机自启、启动后自动运行上次隧道。
 - **服务模式**：调用官方 `cloudflared service install/uninstall`，通过 UAC 提权执行。
 - **日志**：按配置/级别过滤、搜索、暂停滚动、导出；默认对邮箱和 Token 做脱敏。
-- **界面**：明/暗主题、公网地址一键复制/打开、二维码、单实例运行。
+- **界面**：默认深色主题、明/暗/跟随系统、公网地址一键复制/打开、二维码、单实例运行。
+- **防误删**：删除配置、删除 ingress 规则、删除远程隧道、清空日志、卸载服务、运行中退出都有二次确认；只剩一个配置时禁止删除。
+- **关于页**：内置 GitHub 仓库、Releases、Issues 链接和一键复制仓库地址。
 
 ## 下载与使用
 
-1. 到 [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest) 下载 `CloudflareTunnelPanel-v2.1.0.exe`。
+1. 到 [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest) 下载 `CloudflareTunnelPanel-v2.1.1.exe`。
 2. 把 EXE 放到一个**可写目录**（不要放 `Program Files`）。
 3. 首次启动后，在「设置 → cloudflared 运行文件」点「一键下载官方 cloudflared」，或点「选择…」指定已有的 `cloudflared.exe`。也可以直接把 `cloudflared.exe` 放在 EXE 同目录，程序会自动检测。
 4. 选择模式、填写参数，点右上角「启动隧道」。
@@ -103,6 +113,15 @@ sudo apt-get install mingw-w64
 产物在 `target/x86_64-pc-windows-gnu/release/tunnel-panel.exe`。
 
 > 仓库只保留 1.6 MB 的中文字体子集 `assets/ui-subset.otf`，不包含 16 MB 的全量 Noto Sans SC。若需重新生成子集，下载全量字体后用 `fontTools` 的 `pyftsubset` 按界面用字重新裁剪即可。
+
+## v2.1.1 更新
+
+- 首次启动默认深色，不再跟随系统落进浅色主题；已保存的主题设置不强制迁移。
+- 重做复选框与输入框边框：深色卡片上「开机自启 / 启动后自动运行 / 跳过证书校验」等控件有明确亮边和选中态。
+- ingress 改为响应式布局：宽窗口时域名与本地服务分列并保证最小宽度，窄窗口自动换行，不再被压成 `app.e` / `http://`。
+- 所有删除类操作加确认弹窗，Esc 可取消，危险动作使用红色确认按钮。
+- 关于页增加 GitHub 仓库 / Releases / Issues 链接与复制仓库地址按钮。
+- 版本资源更新为 2.1.1.0。
 
 ## 已知限制
 

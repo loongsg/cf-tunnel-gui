@@ -1,6 +1,6 @@
 [package]
 name = "tunnel-panel"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 description = "Cloudflare Tunnel Windows 控制面板（调用官方 cloudflared.exe）"
 

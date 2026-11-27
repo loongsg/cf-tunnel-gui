@@ -18,6 +18,15 @@ use std::time::{Duration, Instant};
 pub const APP_TITLE: &str = "Cloudflare 隧道控制面板";
 const SIDEBAR_W: f32 = 248.0;
 
+/// 解析配置主题：system 跟随操作系统，其余显式覆盖。
+fn resolve_dark(theme: &str, ctx: &egui::Context) -> bool {
+    match theme {
+        "light" => false,
+        "dark" => true,
+        _ => matches!(ctx.system_theme(), Some(egui::Theme::Dark)),
+    }
+}
+
 #[derive(PartialEq, Eq, Clone, Copy, Default)]
 enum RunState {
     #[default]
@@ -78,7 +87,8 @@ enum Act {
     Stop(String),
     StopAll,
     NewProfile,
-    DeleteProfile,
+    DeleteProfile(String),
+    DeleteIngress(String, usize),
     Login,
     ListTunnels,
     CreateTunnel(String),
@@ -191,6 +201,24 @@ impl Default for Instance {
     }
 }
 
+#[derive(Clone)]
+enum ConfirmAction {
+    DeleteProfile(String),
+    DeleteIngress(String, usize),
+    DeleteTunnel(String),
+    ClearLogs,
+    UninstallService,
+    Exit,
+}
+
+#[derive(Clone)]
+struct ConfirmDialog {
+    title: String,
+    message: String,
+    confirm_label: String,
+    action: ConfirmAction,
+}
+
 pub struct PanelApp {
     cfg: Config,
     cf: Cloudflared,
@@ -234,7 +262,7 @@ pub struct PanelApp {
     autostart: bool,
     token_input: String,
     token_loaded_for: String,
-    confirm_delete: Option<String>,
+    confirm: Option<ConfirmDialog>,
     window_dirty: Option<Instant>,
 }
 
@@ -247,11 +275,7 @@ impl PanelApp {
         tray_rx: Receiver<crate::tray::TrayAction>,
         start_hidden: bool,
     ) -> Self {
-        let dark = match cfg.ui.theme.as_str() {
-            "light" => false,
-            "dark" => true,
-            _ => cc.egui_ctx.style().visuals.dark_mode,
-        };
+        let dark = resolve_dark(&cfg.ui.theme, &cc.egui_ctx);
         theme::apply(&cc.egui_ctx, dark);
         config::ensure_dirs();
         let log_file = open_log_file();
@@ -300,7 +324,7 @@ impl PanelApp {
             autostart,
             token_input,
             token_loaded_for,
-            confirm_delete: None,
+            confirm: None,
             window_dirty: None,
         }
     }
@@ -1036,24 +1060,33 @@ impl PanelApp {
                 self.renaming = Some((id, name));
                 self.touch();
             }
-            Act::DeleteProfile => {
+            Act::DeleteProfile(id) => {
                 if self.cfg.profiles.len() <= 1 {
                     self.notify("至少保留一个隧道配置");
-                } else {
-                    let id = self.cfg.selected_id();
+                } else if let Some(idx) = self.cfg.profiles.iter().position(|p| p.id == id) {
                     self.stop(&id);
                     self.instances.remove(&id);
                     self.rxs.remove(&id);
-                    self.cfg.profiles.retain(|p| p.id != id);
+                    self.cfg.profiles.remove(idx);
                     let _ = std::fs::remove_dir_all(cloudflared::profile_dir(&id));
-                    self.cfg.last_profile = self
-                        .cfg
-                        .profiles
-                        .first()
-                        .map(|p| p.id.clone())
-                        .unwrap_or_default();
+                    if self.cfg.last_profile == id {
+                        self.cfg.last_profile = self
+                            .cfg
+                            .profiles
+                            .get(idx.min(self.cfg.profiles.len().saturating_sub(1)))
+                            .map(|p| p.id.clone())
+                            .unwrap_or_default();
+                    }
                     self.touch();
                     self.save_now();
+                }
+            }
+            Act::DeleteIngress(id, index) => {
+                if let Some(p) = self.cfg.profile_mut(&id) {
+                    if index < p.local.ingress.len() {
+                        p.local.ingress.remove(index);
+                        self.touch();
+                    }
                 }
             }
             Act::Login => self.op_login(),
@@ -1122,6 +1155,10 @@ impl PanelApp {
             }
             Act::OpenConfigDir => config::open_folder(&config::config_dir()),
             Act::ToggleStorage => {
+                if self.running_count() > 0 {
+                    self.set_error("请先停止所有隧道，再切换配置存储位置");
+                    return;
+                }
                 let to_portable = !config::portable_mode();
                 match config::set_storage_portable(to_portable) {
                     Ok(_) => self.notify(if to_portable {
@@ -1158,11 +1195,144 @@ impl PanelApp {
                 self.notify("令牌已加密保存（DPAPI）");
             }
             Act::SaveConfig => self.save_now(),
-            Act::Quit => {
-                self.exit_requested = true;
-                self.shutdown_all();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+            Act::Quit => self.quit(ctx),
+        }
+    }
+
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.exit_requested = true;
+        self.shutdown_all();
+        self.save_now();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn ask_delete_profile(&mut self, id: &str) {
+        if self.cfg.profiles.len() <= 1 {
+            self.notify("至少保留一个隧道配置");
+            return;
+        }
+        let Some(p) = self.cfg.profile(id) else { return };
+        let name = p.name.clone();
+        let running = self.running(id);
+        self.confirm = Some(ConfirmDialog {
+            title: format!("删除配置「{name}」？"),
+            message: format!(
+                "{}
+
+会删除本地的配置、日志目录和加密令牌；不会删除 Cloudflare 上的隧道与 DNS 记录。此操作不可撤销。",
+                if running {
+                    "该配置的隧道正在运行，将先停止。"
+                } else {
+                    "该配置当前未运行。"
+                }
+            ),
+            confirm_label: "删除配置".into(),
+            action: ConfirmAction::DeleteProfile(id.to_string()),
+        });
+    }
+
+    fn ask_delete_ingress(&mut self, id: &str, index: usize, host: &str) {
+        self.confirm = Some(ConfirmDialog {
+            title: "删除这条入口规则？".into(),
+            message: format!(
+                "域名：{}
+
+尚未保存的修改会一并丢失；删除后需点「保存并校验配置」才会写入磁盘。",
+                if host.trim().is_empty() { "（空域名）" } else { host }
+            ),
+            confirm_label: "删除规则".into(),
+            action: ConfirmAction::DeleteIngress(id.to_string(), index),
+        });
+    }
+
+    fn ask_clear_logs(&mut self) {
+        self.confirm = Some(ConfirmDialog {
+            title: "清空界面日志？".into(),
+            message: "只清空当前窗口里显示的日志，不会删除磁盘上的 logs/ 文件。".into(),
+            confirm_label: "清空".into(),
+            action: ConfirmAction::ClearLogs,
+        });
+    }
+
+    fn ask_uninstall_service(&mut self) {
+        self.confirm = Some(ConfirmDialog {
+            title: "卸载 Cloudflare 服务？".into(),
+            message: "会停止系统里的 cloudflared 服务，所有依赖该服务的隧道都会断开；已安装的隧道配置不会被删除。".into(),
+            confirm_label: "卸载服务".into(),
+            action: ConfirmAction::UninstallService,
+        });
+    }
+
+    fn ask_exit(&mut self) {
+        self.confirm = Some(ConfirmDialog {
+            title: "退出控制面板？".into(),
+            message: format!(
+                "当前有 {} 条隧道正在运行，退出会立即停止它们。",
+                self.running_count()
+            ),
+            confirm_label: "退出并停止".into(),
+            action: ConfirmAction::Exit,
+        });
+    }
+
+    fn run_confirmed(&mut self, action: ConfirmAction, ctx: &egui::Context) {
+        match action {
+            ConfirmAction::DeleteProfile(id) => self.handle(Act::DeleteProfile(id), ctx),
+            ConfirmAction::DeleteIngress(id, i) => self.handle(Act::DeleteIngress(id, i), ctx),
+            ConfirmAction::DeleteTunnel(name) => self.handle(Act::DeleteTunnel(name), ctx),
+            ConfirmAction::ClearLogs => self.handle(Act::ClearLogs, ctx),
+            ConfirmAction::UninstallService => self.op_service(false),
+            ConfirmAction::Exit => self.quit(ctx),
+        }
+    }
+
+    fn ui_confirm(&mut self, ctx: &egui::Context) {
+        if self.confirm.is_none() {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.confirm = None;
+            return;
+        }
+        let Some(d) = self.confirm.clone() else { return };
+        let pal = theme::palette(self.dark);
+        let mut action = None;
+        egui::Modal::new(egui::Id::new("confirm_modal"))
+            .backdrop_color(egui::Color32::from_black_alpha(140))
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.control_border))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.heading(&d.title);
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(&d.message).wrap());
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        self.confirm = None;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(&d.confirm_label)
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(theme::danger(self.dark)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(d.action.clone());
+                    }
+                });
+            });
+        if let Some(a) = action {
+            self.confirm = None;
+            self.run_confirmed(a, ctx);
         }
     }
 
@@ -1214,7 +1384,7 @@ impl PanelApp {
                 ui.horizontal(|ui| {
                     ui.heading("隧道面板");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.small("v2.1");
+                        ui.small(format!("v{}", env!("CARGO_PKG_VERSION")));
                     });
                 });
                 ui.small("Cloudflare Tunnel 控制台");
@@ -1778,7 +1948,7 @@ impl PanelApp {
                     acts.push(Act::ServiceInstall);
                 }
                 if ui.button("卸载服务").clicked() {
-                    acts.push(Act::ServiceUninstall);
+                    self.ask_uninstall_service();
                 }
                 if !crate::winutil::is_admin() {
                     ui.small("安装/卸载会弹出 UAC 提权");
@@ -1897,20 +2067,22 @@ impl PanelApp {
                     }
                 ));
                 ui.horizontal(|ui| {
-                    if ui.small_button("删除选中隧道").clicked()
-                        && !p.local.tunnel_name.is_empty()
-                    {
-                        self.confirm_delete = Some(p.local.tunnel_name.clone());
-                    }
-                    if let Some(name) = self.confirm_delete.clone() {
-                        ui.colored_label(theme::danger(self.dark), format!("确认删除 {name}？"));
-                        if ui.small_button("确认").clicked() {
-                            acts.push(Act::DeleteTunnel(name.clone()));
-                            self.confirm_delete = None;
-                        }
-                        if ui.small_button("取消").clicked() {
-                            self.confirm_delete = None;
-                        }
+                    let name = p.local.tunnel_name.clone();
+                    let del = ui.add_enabled(
+                        !name.is_empty(),
+                        egui::Button::new(
+                            egui::RichText::new("删除选中隧道")
+                                .color(theme::danger(self.dark)),
+                        )
+                        .small(),
+                    );
+                    if del.clicked() {
+                        self.confirm = Some(ConfirmDialog {
+                            title: format!("删除 Cloudflare 隧道「{name}」？"),
+                            message: "仅删除云端隧道，不会自动删除已添加的 DNS 路由。DNS 记录需要到 Cloudflare 后台或使用 cloudflared tunnel cleanup 清理。此操作不可撤销。".into(),
+                            confirm_label: "删除隧道".into(),
+                            action: ConfirmAction::DeleteTunnel(name),
+                        });
                     }
                 });
             });
@@ -1940,38 +2112,85 @@ impl PanelApp {
             });
             ui.small("域名 -> 本地服务。保存时会自动补 http_status:404 兜底，并调用 cloudflared 官方校验。");
             ui.add_space(6.0);
-            let mut remove = None;
+            let mut remove: Option<(usize, String)> = None;
+            if p.local.ingress.is_empty() {
+                ui.small("还没有入口规则，点右上角「＋ 添加」创建一条。");
+            }
+            let avail = ui.available_width();
+            let wide = avail >= 700.0;
+            let profile_id = p.id.clone();
             ui.add_enabled_ui(!locked, |ui| {
-                egui::Grid::new("ingress_grid")
-                    .num_columns(4)
-                    .spacing([8.0, 6.0])
-                    .show(ui, |ui| {
+                if wide {
+                    ui.horizontal(|ui| {
                         ui.small("域名");
+                        ui.add_space(6.0);
                         ui.small("本地服务");
+                        ui.add_space(6.0);
                         ui.small("跳过证书校验");
-                        ui.small("");
-                        ui.end_row();
-                        for (i, row) in p.local.ingress.iter_mut().enumerate() {
-                            ui.add(
+                    });
+                }
+                for (i, row) in p.local.ingress.iter_mut().enumerate() {
+                    let host = row.hostname.clone();
+                    if wide {
+                        ui.horizontal(|ui| {
+                            let host_w = (avail * 0.34).clamp(200.0, 320.0);
+                            let svc_w = (avail - host_w - 190.0).max(240.0);
+                            ui.add_sized(
+                                [host_w, 28.0],
                                 egui::TextEdit::singleline(&mut row.hostname)
-                                    .desired_width(190.0)
                                     .hint_text("app.example.com"),
                             );
-                            ui.add(
+                            ui.add_sized(
+                                [svc_w, 28.0],
                                 egui::TextEdit::singleline(&mut row.service)
-                                    .desired_width(230.0)
                                     .hint_text("http://localhost:8000"),
                             );
-                            ui.checkbox(&mut row.no_tls_verify, "");
-                            if ui.small_button("删除").clicked() {
-                                remove = Some(i);
+                            theme::checkbox(ui, &mut row.no_tls_verify, "跳过证书校验");
+                            if ui
+                                .button(
+                                    egui::RichText::new("删除")
+                                        .color(theme::danger(self.dark)),
+                                )
+                                .clicked()
+                            {
+                                remove = Some((i, host.clone()));
                             }
-                            ui.end_row();
-                        }
-                    });
+                        });
+                    } else {
+                        ui.small("域名");
+                        ui.add_sized(
+                            [ui.available_width(), 28.0],
+                            egui::TextEdit::singleline(&mut row.hostname)
+                                .hint_text("app.example.com"),
+                        );
+                        ui.small("本地服务");
+                        ui.add_sized(
+                            [ui.available_width(), 28.0],
+                            egui::TextEdit::singleline(&mut row.service)
+                                .hint_text("http://localhost:8000"),
+                        );
+                        ui.horizontal(|ui| {
+                            theme::checkbox(ui, &mut row.no_tls_verify, "跳过证书校验");
+                            if ui
+                                .button(
+                                    egui::RichText::new("删除")
+                                        .color(theme::danger(self.dark)),
+                                )
+                                .clicked()
+                            {
+                                remove = Some((i, host.clone()));
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
             });
-            if let Some(i) = remove {
-                p.local.ingress.remove(i);
+            if let Some((i, host)) = remove {
+                if host.trim().is_empty() {
+                    p.local.ingress.remove(i);
+                } else {
+                    self.ask_delete_ingress(&profile_id, i, &host);
+                }
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -2065,7 +2284,7 @@ impl PanelApp {
                             ui.end_row();
 
                             ui.label("连接区域");
-                            ui.checkbox(&mut p.advanced.us_region, "仅使用美国区域（--region us）");
+                            theme::checkbox(ui, &mut p.advanced.us_region, "仅使用美国区域（--region us）");
                             ui.end_row();
 
                             ui.label("重试次数");
@@ -2115,11 +2334,7 @@ impl PanelApp {
                             {
                                 if ui.selectable_label(cur == v, label).clicked() && cur != v {
                                     self.cfg.ui.theme = v.into();
-                                    self.dark = match v {
-                                        "light" => false,
-                                        "dark" => true,
-                                        _ => self.dark,
-                                    };
+                                    self.dark = resolve_dark(v, ui.ctx());
                                     theme::apply(ui.ctx(), self.dark);
                                     self.touch();
                                 }
@@ -2149,7 +2364,7 @@ impl PanelApp {
 
                     ui.label("开机自启");
                     let mut auto = self.autostart;
-                    if ui.checkbox(&mut auto, "启动时最小化到托盘").changed() {
+                    if theme::checkbox(ui, &mut auto, "登录 Windows 后自动启动").changed() {
                         match crate::winutil::set_autostart(auto) {
                             Ok(_) => {
                                 self.autostart = auto;
@@ -2168,18 +2383,14 @@ impl PanelApp {
                     ui.end_row();
 
                     ui.label("启动后自动运行上次隧道");
-                    if ui
-                        .checkbox(&mut self.cfg.autostart_last_tunnel, "")
-                        .changed()
+                    if theme::checkbox(ui, &mut self.cfg.autostart_last_tunnel, "").changed()
                     {
                         self.touch();
                     }
                     ui.end_row();
 
                     ui.label("日志脱敏");
-                    if ui
-                        .checkbox(&mut self.cfg.ui.mask_sensitive, "隐藏邮箱与令牌")
-                        .changed()
+                    if theme::checkbox(ui, &mut self.cfg.ui.mask_sensitive, "隐藏邮箱与令牌").changed()
                     {
                         self.touch();
                     }
@@ -2261,14 +2472,44 @@ impl PanelApp {
             ui.set_min_width(ui.available_width());
             ui.label(egui::RichText::new("关于").strong());
             ui.small(format!(
-                "Cloudflare 隧道控制面板 v2.1.0 · cloudflared {}",
+                "Cloudflare 隧道控制面板 v{} · cloudflared {}",
+                env!("CARGO_PKG_VERSION"),
                 self.cf.version_text()
             ));
             ui.small("非官方工具，仅调用官方 cloudflared.exe；流量走 Cloudflare 官方隧道网络。");
+            ui.add_space(6.0);
+            ui.hyperlink_to(
+                "GitHub 仓库：loongsg/cf-tunnel-gui",
+                "https://github.com/loongsg/cf-tunnel-gui",
+            );
+            ui.hyperlink_to(
+                "Releases：下载最新版本",
+                "https://github.com/loongsg/cf-tunnel-gui/releases",
+            );
+            ui.hyperlink_to(
+                "问题反馈：提交 Issue",
+                "https://github.com/loongsg/cf-tunnel-gui/issues",
+            );
+            if ui.small_button("复制仓库链接").clicked() {
+                ui.ctx()
+                    .copy_text("https://github.com/loongsg/cf-tunnel-gui".to_owned());
+                self.notify("已复制仓库链接");
+            }
         });
         ui.add_space(8.0);
-        if ui.button("删除当前隧道配置").clicked() {
-            acts.push(Act::DeleteProfile);
+        let can_delete = self.cfg.profiles.len() > 1;
+        let del = ui.add_enabled(
+            can_delete,
+            egui::Button::new(
+                egui::RichText::new("删除当前隧道配置").color(theme::danger(self.dark)),
+            ),
+        );
+        if del.clicked() {
+            let id = self.cfg.selected_id();
+            self.ask_delete_profile(&id);
+        }
+        if !can_delete {
+            del.on_hover_text("至少保留一个配置");
         }
     }
 
@@ -2312,10 +2553,10 @@ impl PanelApp {
                     .desired_width(140.0)
                     .hint_text("搜索"),
             );
-            ui.checkbox(&mut self.log_paused, "暂停滚动");
+            theme::checkbox(ui, &mut self.log_paused, "暂停滚动");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("清空").clicked() {
-                    acts.push(Act::ClearLogs);
+                if ui.small_button("清空界面日志").clicked() {
+                    self.ask_clear_logs();
                 }
                 if ui.small_button("导出").clicked() {
                     acts.push(Act::ExportLogs);
@@ -2405,6 +2646,12 @@ impl eframe::App for PanelApp {
             }
         }
 
+        if self.cfg.ui.theme == "system" {
+            let system_dark = resolve_dark("system", ctx);
+            if system_dark != self.dark {
+                self.dark = system_dark;
+            }
+        }
         if self.dark != ctx.style().visuals.dark_mode {
             theme::apply(ctx, self.dark);
         }
@@ -2433,9 +2680,17 @@ impl eframe::App for PanelApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.exit_requested || self.cfg.ui.close_action == "exit" {
+            if self.exit_requested {
                 self.shutdown_all();
                 self.save_now();
+            } else if self.cfg.ui.close_action == "exit" {
+                if self.running_count() > 0 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.ask_exit();
+                } else {
+                    self.shutdown_all();
+                    self.save_now();
+                }
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -2456,10 +2711,13 @@ impl eframe::App for PanelApp {
                 }
                 crate::tray::TrayAction::Stop => self.stop_all(),
                 crate::tray::TrayAction::Exit => {
-                    self.exit_requested = true;
-                    self.shutdown_all();
-                    self.save_now();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    if self.running_count() > 0 {
+                        self.ask_exit();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    } else {
+                        self.quit(ctx);
+                    }
                 }
             }
         }
@@ -2609,14 +2867,20 @@ impl eframe::App for PanelApp {
                                     {
                                         acts.push(Act::SaveConfig);
                                     }
-                                    if ui
-                                        .small_button(
+                                    let can_delete = self.cfg.profiles.len() > 1;
+                                    let del = ui.add_enabled(
+                                        can_delete,
+                                        egui::Button::new(
                                             egui::RichText::new("删除此配置")
                                                 .color(theme::danger(self.dark)),
                                         )
-                                        .clicked()
-                                    {
-                                        acts.push(Act::DeleteProfile);
+                                        .small(),
+                                    );
+                                    if del.clicked() {
+                                        self.ask_delete_profile(&p.id);
+                                    }
+                                    if !can_delete {
+                                        del.on_hover_text("至少保留一个配置");
                                     }
                                     ui.small(format!("配置 ID：{}", p.id));
                                 });
@@ -2640,6 +2904,8 @@ impl eframe::App for PanelApp {
         for a in acts {
             self.handle(a, ctx);
         }
+
+        self.ui_confirm(ctx);
 
         if let Some((msg, at)) = self.toast.clone() {
             if at.elapsed() > Duration::from_secs(2) {

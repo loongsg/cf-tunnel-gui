@@ -21,7 +21,7 @@ pub struct UiCfg {
 impl Default for UiCfg {
     fn default() -> Self {
         Self {
-            theme: "system".into(),
+            theme: "dark".into(),
             close_action: "tray".into(),
             start_minimized: false,
             window: None,
