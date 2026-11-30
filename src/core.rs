@@ -130,36 +130,100 @@ pub struct TunnelInfo {
     pub connections: String,
 }
 
-/// 解析 `cloudflared tunnel list` 的表格输出。
+/// 解析 `cloudflared tunnel list` 输出，兼容表格和 JSON。
 pub fn parse_tunnel_list(text: &str) -> Vec<TunnelInfo> {
+    parse_tunnel_list_json(text).unwrap_or_else(|| parse_tunnel_list_table(text))
+}
+
+fn parse_tunnel_list_json(text: &str) -> Option<Vec<TunnelInfo>> {
+    let v: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    let arr = v
+        .get("result")
+        .and_then(|r| r.as_array())
+        .or_else(|| v.as_array())?;
+
+    let mut out = Vec::new();
+    for item in arr {
+        let id = item.get("id").and_then(|x| x.as_str())?.to_string();
+        let metadata_name = item
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(|x| x.as_str());
+        let name = item
+            .get("name")
+            .and_then(|x| x.as_str())
+            .filter(|n| !n.is_empty())
+            .or(metadata_name)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&id)
+            .to_string();
+        let created = item
+            .get("created_at")
+            .or_else(|| item.get("conns_active_at"))
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let connections = item
+            .get("status")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string();
+        out.push(TunnelInfo {
+            name,
+            id,
+            created,
+            connections,
+        });
+    }
+    Some(out)
+}
+
+fn parse_tunnel_list_table(text: &str) -> Vec<TunnelInfo> {
     static UUID: OnceLock<Regex> = OnceLock::new();
+    static DATE: OnceLock<Regex> = OnceLock::new();
     let uuid = UUID.get_or_init(|| {
         Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
             .unwrap()
     });
+    let date = DATE.get_or_init(|| Regex::new(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?").unwrap());
+    let status_words = [
+        "healthy", "degraded", "inactive", "down", "active", "connected",
+    ];
     let mut out = Vec::new();
+
     for raw in text.lines() {
         let line = raw.trim_end();
-        if line.trim().is_empty() {
+        let lower = line.to_lowercase();
+        if line.trim().is_empty()
+            || line.trim().starts_with('-')
+            || (lower.contains("name") && lower.contains("id"))
+        {
             continue;
         }
         let Some(m) = uuid.find(line) else { continue };
-        let name = line[..m.start()].trim().to_string();
-        if name.is_empty() || name.eq_ignore_ascii_case("name") {
+        let before = line[..m.start()].trim();
+        let after = line[m.end()..].trim();
+
+        let (name, rest) = if !before.is_empty() {
+            (before.to_string(), after.to_string())
+        } else {
+            let mut tokens: Vec<&str> = after.split_whitespace().collect();
+            // 跳过状态列后，剩下的第一个词通常是隧道名。
+            tokens.retain(|t| !status_words.contains(&t.to_lowercase().as_str()));
+            let name = tokens.first().copied().unwrap_or_default().to_string();
+            let rest = tokens.iter().skip(1).copied().collect::<Vec<_>>().join(" ");
+            (name, rest)
+        };
+        if name.is_empty() {
             continue;
         }
-        let rest = line[m.end()..].trim();
-        // 剩余部分形如：2024-01-01 10:00:00  2xLAX, 1xSEA
-        let created = rest
-            .split_whitespace()
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let connections = rest
-            .split_whitespace()
-            .skip(2)
-            .collect::<Vec<_>>()
-            .join(" ");
+
+        let date_pos = date.find(&rest);
+        let created = date_pos.map(|d| d.as_str().to_string()).unwrap_or_default();
+        let connections = date_pos
+            .map(|d| rest[d.end()..].trim().to_string())
+            .unwrap_or_else(|| rest.clone());
+
         out.push(TunnelInfo {
             name,
             id: m.as_str().to_string(),
@@ -225,6 +289,31 @@ pub fn parse_service_state(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 识别 DNS 路由冲突：同名 A/CNAME 记录已存在（cloudflared 常见 code: 1003）。
+pub fn is_dns_record_conflict(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("code: 1003")
+        || lower.contains("1003")
+        || lower.contains("cname record already exists")
+        || lower.contains("record already exists")
+        || lower.contains("a record already exists")
+}
+
+/// 识别 QUIC/UDP 连接失败，建议临时切换 HTTP2。
+pub fn looks_like_quic_failure(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    (lower.contains("context canceled") || lower.contains("context deadline exceeded"))
+        && (lower.contains("quic") || lower.contains("udp") || lower.contains("7844"))
+}
+
+/// 识别 cloudflared 已有证书导致登录拒绝继续的保护性报错。
+pub fn is_existing_cert_error(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("existing certificate")
+        || lower.contains("would overwrite")
+        || lower.contains("move or delete that file")
 }
 
 #[cfg(test)]
@@ -329,6 +418,26 @@ office tunnel   9a1c7d2e-1111-2222-3333-444455556666 2025-02-03 09:30:00  -\n";
     }
 
     #[test]
+    fn tunnel_list_id_first_column() {
+        let text = "ID                                   NAME       STATUS    CREATED\n\
+9a1c7d2e-1111-2222-3333-444455556666 office     inactive 2025-02-03 09:30:00  -\n";
+        let list = parse_tunnel_list(text);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "office");
+        assert_eq!(list[0].id, "9a1c7d2e-1111-2222-3333-444455556666");
+        assert_eq!(list[0].created, "2025-02-03");
+    }
+
+    #[test]
+    fn tunnel_list_json() {
+        let text = r#"{"success":true,"result":[{"id":"6ff42ae2-765d-4adf-8112-31c55c1551ef","metadata":{"name":"dev"},"status":"healthy","created_at":"2026-11-01T01:02:03Z"}]}"#;
+        let list = parse_tunnel_list(text);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "dev");
+        assert_eq!(list[0].connections, "healthy");
+    }
+
+    #[test]
     fn create_output_id() {
         let text = "Created tunnel dev with id 6ff42ae2-765d-4adf-8112-31c55c1551ef\n";
         assert_eq!(
@@ -345,6 +454,26 @@ office tunnel   9a1c7d2e-1111-2222-3333-444455556666 2025-02-03 09:30:00  -\n";
         let old = parse_version("cloudflared version 2024.12.0").unwrap();
         assert!(!supports_allowed_mail(Some(old)));
         assert!(!supports_allowed_mail(None));
+    }
+
+    #[test]
+    fn detect_dns_record_conflict() {
+        assert!(is_dns_record_conflict("error code: 1003, record already exists"));
+        assert!(is_dns_record_conflict("CNAME record already exists for app.example.com"));
+        assert!(!is_dns_record_conflict("Registered tunnel connection"));
+    }
+
+    #[test]
+    fn detect_quic_failure() {
+        assert!(looks_like_quic_failure("context canceled: quic connection refused"));
+        assert!(!looks_like_quic_failure("connection refused: dial tcp localhost:8000"));
+    }
+
+    #[test]
+    fn detect_existing_cert_error() {
+        let text = "ERR You have an existing certificate at C:\\Users\\Administrator\\.cloudflared\\cert.pem which login would overwrite. If this is intentional, please move or delete that file then run this command again.";
+        assert!(is_existing_cert_error(text));
+        assert!(!is_existing_cert_error("Registered tunnel connection"));
     }
 
     #[test]

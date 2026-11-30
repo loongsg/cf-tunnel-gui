@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Sender;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DOWNLOAD_URL: &str =
     "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe";
@@ -128,14 +128,119 @@ pub fn cert_path() -> PathBuf {
     }
 }
 
-pub fn credentials_path(tunnel_id: &str) -> PathBuf {
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        PathBuf::from(profile)
-            .join(".cloudflared")
-            .join(format!("{tunnel_id}.json"))
-    } else {
-        crate::config::config_dir().join(format!("{tunnel_id}.json"))
+/// 登录前把已有 `cert.pem` 移到同目录备份；无旧证书时返回 `None`。
+pub fn backup_existing_cert() -> Result<Option<PathBuf>, String> {
+    let cert = cert_path();
+    if !cert.is_file() {
+        return Ok(None);
     }
+    let parent = cert
+        .parent()
+        .ok_or_else(|| crate::i18n::t("error.cert_backup_path"))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| crate::i18n::tf("error.cert_backup_dir", &[("error", &e.to_string())]))?;
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| crate::i18n::tf("error.cert_backup_time", &[("error", &e.to_string())]))?
+        .as_secs();
+    let mut backup = parent.join(format!("cert.pem.bak-{secs}.pem"));
+    let mut seq = 1u32;
+    while backup.exists() {
+        backup = parent.join(format!("cert.pem.bak-{secs}-{seq}.pem"));
+        seq += 1;
+    }
+    std::fs::rename(&cert, &backup)
+        .map_err(|e| crate::i18n::tf("error.cert_backup_move", &[("error", &e.to_string())]))?;
+    Ok(Some(backup))
+}
+
+/// 登录失败且未生成新证书时，把备份证书还原回原路径。
+pub fn restore_cert(backup: &Path) -> Result<(), String> {
+    if !backup.is_file() {
+        return Ok(());
+    }
+    let cert = cert_path();
+    if cert.is_file() {
+        return Ok(());
+    }
+    std::fs::rename(backup, &cert)
+        .map_err(|e| crate::i18n::tf("error.cert_restore", &[("error", &e.to_string())]))?;
+    Ok(())
+}
+
+pub fn credentials_candidates(tunnel_id: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        out.push(
+            PathBuf::from(profile)
+                .join(".cloudflared")
+                .join(format!("{tunnel_id}.json")),
+        );
+    }
+    out.push(crate::config::config_dir().join(format!("{tunnel_id}.json")));
+    out.push(
+        crate::config::config_dir()
+            .join(".cloudflared")
+            .join(format!("{tunnel_id}.json")),
+    );
+    out
+}
+
+pub fn credentials_path(tunnel_id: &str) -> PathBuf {
+    credentials_candidates(tunnel_id)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| crate::config::config_dir().join(format!("{tunnel_id}.json")))
+}
+
+pub fn resolve_credentials_path(tunnel_id: &str) -> Option<PathBuf> {
+    credentials_candidates(tunnel_id)
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+/// 本地隧道启动前检查授权证书、凭据文件和入口规则。
+pub fn validate_local_profile(p: &Profile) -> Result<(), String> {
+    if p.local.tunnel_name.trim().is_empty() {
+        return Err(crate::i18n::t("error.named_tunnel_missing"));
+    }
+    if p.local.tunnel_id.trim().is_empty() {
+        return Err(crate::i18n::t("error.tunnel_id_missing"));
+    }
+    if !cert_path().is_file() {
+        return Err(crate::i18n::t("error.cert_missing"));
+    }
+    let cred = resolve_credentials_path(&p.local.tunnel_id).ok_or_else(|| {
+        crate::i18n::tf(
+            "error.credentials_missing",
+            &[("path", &credentials_path(&p.local.tunnel_id).display().to_string())],
+        )
+    })?;
+    let text = std::fs::read_to_string(&cred)
+        .map_err(|e| crate::i18n::tf("error.credentials_unreadable", &[("error", &e.to_string())]))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| crate::i18n::t("error.credentials_invalid"))?;
+    if value.get("TunnelID").is_none() && value.get("AccountTag").is_none() {
+        return Err(crate::i18n::t("error.credentials_invalid"));
+    }
+    let has_ingress = p
+        .local
+        .ingress
+        .iter()
+        .any(|r| !r.hostname.trim().is_empty() && !r.service.trim().is_empty());
+    if !has_ingress {
+        return Err(crate::i18n::t("error.ingress_empty"));
+    }
+    if let Some((prev, next)) = crate::config::first_shadowed_ingress(&p.local.ingress) {
+        return Err(crate::i18n::tf(
+            "error.ingress_shadow",
+            &[
+                ("first", &prev.to_string()),
+                ("second", &next.to_string()),
+            ],
+        ));
+    }
+    Ok(())
 }
 
 pub fn advanced_args(adv: &Advanced) -> Vec<String> {
@@ -168,6 +273,8 @@ pub fn advanced_args(adv: &Advanced) -> Vec<String> {
 }
 
 /// 构造运行命令参数（不含 exe 路径）。
+///
+/// 运行级 flag 统一放在 `run` 之前；本地模式 `run <tunnel-name>` 保持最后一个位置参数。
 pub fn build_run_args(
     p: &Profile,
     metrics: &str,
@@ -179,13 +286,18 @@ pub fn build_run_args(
         "--output".into(),
         "json".into(),
     ];
+    args.extend(advanced_args(&p.advanced));
+    args.push("--metrics".into());
+    args.push(metrics.to_string());
+
     match p.mode.as_str() {
         "token" => {
             let token = crate::config::open(&p.token_enc)
                 .ok_or_else(|| crate::i18n::t("error.token_missing"))?;
+            if !token.starts_with("eyJ") || token.len() < 20 {
+                return Err(crate::i18n::t("error.token_invalid"));
+            }
             args.push("run".into());
-            args.push("--token".into());
-            args.push(token);
         }
         "local" => {
             if p.local.tunnel_name.trim().is_empty() {
@@ -202,21 +314,30 @@ pub fn build_run_args(
                 .ok_or_else(|| crate::i18n::t("error.target_invalid"))?;
             args.push("--url".into());
             args.push(target);
-        }
-    }
-    args.extend(advanced_args(&p.advanced));
-    args.push("--metrics".into());
-    args.push(metrics.to_string());
-    if p.mode == "quick" {
-        let mails = p.quick.allowed_mail.trim();
-        if !mails.is_empty() {
-            for m in mails.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                args.push("--allowed-mail".into());
-                args.push(m.to_string());
+            let mails = p.quick.allowed_mail.trim();
+            if !mails.is_empty() {
+                for m in mails.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    args.push("--allowed-mail".into());
+                    args.push(m.to_string());
+                }
             }
         }
     }
     Ok(args)
+}
+
+/// 启动子进程需要注入的环境变量；令牌走环境变量，避免出现在命令行进程列表中。
+pub fn run_env_vars(p: &Profile) -> Result<Vec<(String, String)>, String> {
+    let mut envs = Vec::new();
+    if p.mode == "token" {
+        let token = crate::config::open(&p.token_enc)
+            .ok_or_else(|| crate::i18n::t("error.token_missing"))?;
+        if !token.starts_with("eyJ") || token.len() < 20 {
+            return Err(crate::i18n::t("error.token_invalid"));
+        }
+        envs.push(("TUNNEL_TOKEN".into(), token));
+    }
+    Ok(envs)
 }
 
 pub fn hide_window(cmd: &mut Command) {
@@ -372,7 +493,7 @@ pub fn write_local_config(profile: &Profile, tunnel_id: &str, path: &Path) -> Re
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let creds = credentials_path(tunnel_id);
+    let creds = resolve_credentials_path(tunnel_id).unwrap_or_else(|| credentials_path(tunnel_id));
     let mut yaml = String::new();
     yaml.push_str(&format!("tunnel: {}\n", yaml_scalar(&name)));
     yaml.push_str(&format!(
@@ -388,6 +509,15 @@ pub fn write_local_config(profile: &Profile, tunnel_id: &str, path: &Path) -> Re
             "  - hostname: {}\n",
             yaml_scalar(row.hostname.trim())
         ));
+        if !row.path.trim().is_empty() {
+            let path = row.path.trim();
+            let path = if path.starts_with('/') {
+                path.to_string()
+            } else {
+                format!("/{path}")
+            };
+            yaml.push_str(&format!("    path: {}\n", yaml_scalar(&path)));
+        }
         yaml.push_str(&format!(
             "    service: {}\n",
             yaml_scalar(row.service.trim())
@@ -558,6 +688,38 @@ impl ServiceStatus {
     }
 }
 
+/// 重启已有 Windows 服务以重载本地配置；不会新建服务。
+pub fn service_restart() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut stop = Command::new("net");
+        stop.args(["stop", "cloudflared"]);
+        hide_window(&mut stop);
+        let stopped = stop.output();
+        let _ = stopped;
+
+        std::thread::sleep(std::time::Duration::from_millis(800));
+
+        let mut start = Command::new("net");
+        start.args(["start", "cloudflared"]);
+        hide_window(&mut start);
+        let out = start.output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            let out_text = String::from_utf8_lossy(&out.stdout).to_string();
+            return Err(crate::i18n::tf(
+                "error.service_restart",
+                &[("output", &[out_text, err].join("\n"))],
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(crate::i18n::t("error.windows_only"))
+    }
+}
+
 pub fn service_status() -> ServiceStatus {
     #[cfg(windows)]
     {
@@ -583,5 +745,52 @@ pub fn service_status() -> ServiceStatus {
     #[cfg(not(windows))]
     {
         ServiceStatus::Unsupported
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{IngressRow, Profile};
+
+    fn row(host: &str, path: &str, service: &str) -> IngressRow {
+        IngressRow {
+            hostname: host.into(),
+            path: path.into(),
+            service: service.into(),
+            no_tls_verify: true,
+            http_host_header: String::new(),
+        }
+    }
+
+    #[test]
+    fn writes_multiple_ingress_rules_and_catch_all() {
+        let mut profile = Profile::default();
+        profile.local.tunnel_name = "test".into();
+        profile.local.tunnel_id = "12345678-1234-1234-1234-1234567890ab".into();
+        profile.local.ingress = vec![
+            row("a.example.com", "^/admin$", "http://localhost:8000"),
+            row("a.example.com", "^/kf(/.*)?$", "http://localhost:8080"),
+            row("b.example.com", "^/admin$", "http://localhost:8080"),
+        ];
+
+        let dir = std::env::temp_dir().join(format!(
+            "cf-panel-config-{:?}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let path = dir.join("config.yml");
+        write_local_config(&profile, &profile.local.tunnel_id, &path).unwrap();
+        let yaml = std::fs::read_to_string(&path).unwrap();
+
+        assert_eq!(
+            yaml.matches("hostname: \"a.example.com\"").count(),
+            2
+        );
+        assert!(yaml.contains("hostname: \"b.example.com\""));
+        assert!(yaml.contains("path: \"^/admin$\""));
+        assert!(yaml.contains("path: \"^/kf(/.*)?$\""));
+        assert!(yaml.contains("service: \"http://localhost:8000\""));
+        assert!(yaml.contains("service: \"http://localhost:8080\""));
+        assert!(yaml.trim_end().ends_with("- service: http_status:404"));
     }
 }

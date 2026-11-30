@@ -76,6 +76,7 @@ enum OpEvent {
     LoginDone(Result<String, String>),
     Tunnels(Result<Vec<TunnelInfo>, String>),
     Created(Result<(String, String), String>),
+    Deleted(Result<String, String>),
     Msg(Result<String, String>),
     Download(u64, Option<u64>),
     DownloadDone(Result<String, String>),
@@ -93,11 +94,14 @@ enum Act {
     ListTunnels,
     CreateTunnel(String),
     Route(String, String),
+    RouteAll,
     DeleteTunnel(String),
     SaveLocal,
+    ValidateLocal,
     Download,
     ServiceInstall,
     ServiceUninstall,
+    ServiceRestart,
     RefreshService,
     BrowseExe,
     DetectExe,
@@ -206,6 +210,7 @@ enum ConfirmAction {
     DeleteProfile(String),
     DeleteIngress(String, usize),
     DeleteTunnel(String),
+    ReloginBackup,
     ClearLogs,
     UninstallService,
     Exit,
@@ -510,8 +515,8 @@ impl PanelApp {
         }
 
         let local_cfg_path = if p.mode == "local" {
-            if p.local.tunnel_name.trim().is_empty() || p.local.tunnel_id.trim().is_empty() {
-                self.set_error(i18n::t("error.select_named"));
+            if let Err(e) = cloudflared::validate_local_profile(&p) {
+                self.set_error(e);
                 return;
             }
             let path = cloudflared::profile_dir(id).join("config.yml");
@@ -533,12 +538,22 @@ impl PanelApp {
                 return;
             }
         };
+        let envs = match cloudflared::run_env_vars(&p) {
+            Ok(v) => v,
+            Err(e) => {
+                self.set_error(e);
+                return;
+            }
+        };
 
         let mut cmd = Command::new(self.cf.path.trim());
         cmd.args(&args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (k, v) in &envs {
+            cmd.env(k, v);
+        }
         cloudflared::hide_window(&mut cmd);
         #[cfg(windows)]
         {
@@ -555,14 +570,13 @@ impl PanelApp {
                 return;
             }
         };
-        let stderr = match child.stderr.take() {
-            Some(s) => s,
-            None => {
-                let _ = child.kill();
-                self.set_error(i18n::t("error.no_output"));
-                return;
-            }
-        };
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        if stdout.is_none() && stderr.is_none() {
+            let _ = child.kill();
+            self.set_error(i18n::t("error.no_output"));
+            return;
+        }
         let (tx, rx) = channel();
         self.rxs.insert(id.to_string(), rx);
 
@@ -582,23 +596,12 @@ impl PanelApp {
             }
         };
 
-        let tx_log = tx.clone();
-        std::thread::spawn(move || {
-            use std::io::BufRead;
-            let reader = std::io::BufReader::new(stderr);
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
-                if let Some(log) = core::parse_log_line(&line) {
-                    if let Some(url) = core::extract_quick_url(&log.message) {
-                        let _ = tx_log.send(Event::Url(url));
-                    }
-                    if core::is_registered_connection(&log.message) {
-                        let _ = tx_log.send(Event::Connected);
-                    }
-                    let _ = tx_log.send(Event::Log(log));
-                }
-            }
-        });
+        if let Some(reader) = stdout {
+            spawn_output_reader(reader, tx.clone());
+        }
+        if let Some(reader) = stderr {
+            spawn_output_reader(reader, tx.clone());
+        }
 
         let tx_poll = tx.clone();
         let flag_poll = flag.clone();
@@ -694,24 +697,23 @@ impl PanelApp {
         self.rxs.remove(id);
         let was_user_stop = inst.user_stopped || inst.state == RunState::Stopping;
         if !was_user_stop {
-            let detail = self
+            let recent: Vec<String> = self
                 .log_entries
                 .iter()
                 .rev()
                 .filter(|e| e.pid == id)
-                .find(|e| {
-                    matches!(e.log.level.as_str(), "error" | "fatal")
-                        && !e.log.message.contains("Initiating shutdown")
-                })
-                .or_else(|| {
-                    self.log_entries
-                        .iter()
-                        .rev()
-                        .filter(|e| e.pid == id)
-                        .find(|e| e.log.level == "warn")
-                })
-                .map(|e| e.log.message.clone())
-                .unwrap_or_else(|| i18n::t("error.exit_detail"));
+                .take(12)
+                .map(|e| format!("[{}] {}", e.log.level, e.log.message))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let raw_detail = if recent.is_empty() {
+                i18n::t("error.exit_detail")
+            } else {
+                recent.join("\n")
+            };
+            let detail = diagnostic_hint(&raw_detail);
             let name = self
                 .cfg
                 .profile(id)
@@ -730,6 +732,10 @@ impl PanelApp {
                     ("detail", &detail),
                 ],
             ));
+            self.logs_open = true;
+            self.log_profile = id.to_string();
+            self.log_filter = "all".into();
+            self.log_search.clear();
         }
         self.qr = None;
         self.qr_for = None;
@@ -858,9 +864,26 @@ impl PanelApp {
                         "toast.created_tunnel",
                         &[("name", &name), ("id", &id)],
                     ));
+                    self.op_list();
                     self.touch();
                 }
                 OpEvent::Created(Err(e)) => {
+                    self.op_busy = self.op_busy.saturating_sub(1);
+                    self.set_error(e);
+                }
+                OpEvent::Deleted(Ok(name)) => {
+                    self.op_busy = self.op_busy.saturating_sub(1);
+                    for p in self.cfg.profiles.iter_mut() {
+                        if p.local.tunnel_name == name {
+                            p.local.tunnel_name.clear();
+                            p.local.tunnel_id.clear();
+                        }
+                    }
+                    self.notify(i18n::tf("toast.tunnel_deleted", &[("name", &name)]));
+                    self.op_list();
+                    self.touch();
+                }
+                OpEvent::Deleted(Err(e)) => {
                     self.op_busy = self.op_busy.saturating_sub(1);
                     self.set_error(e);
                 }
@@ -910,6 +933,13 @@ impl PanelApp {
 
     fn op_login(&mut self) {
         let Some(exe) = self.cf_path() else { return };
+        let backup = match cloudflared::backup_existing_cert() {
+            Ok(backup) => backup,
+            Err(e) => {
+                self.set_error(e);
+                return;
+            }
+        };
         let tx = self.op_tx.clone();
         let tx_lines = tx.clone();
         self.spawn_op(move || {
@@ -918,46 +948,108 @@ impl PanelApp {
             let mut child = match child {
                 Ok(c) => c,
                 Err(e) => {
+                    if let Some(backup) = &backup {
+                        let _ = cloudflared::restore_cert(backup);
+                    }
                     let _ = tx.send(OpEvent::LoginDone(Err(e)));
                     return;
                 }
             };
             let cert = cloudflared::cert_path();
             let deadline = Instant::now() + Duration::from_secs(300);
+            let mut recent: VecDeque<String> = VecDeque::new();
+            let finish = |status: Option<std::process::ExitStatus>, recent: &VecDeque<String>| {
+                if cert.is_file() {
+                    let _ = tx.send(OpEvent::LoginDone(Ok(i18n::t("toast.login_complete"))));
+                    return;
+                }
+                if let Some(backup) = &backup {
+                    let _ = cloudflared::restore_cert(backup);
+                }
+                let code = status.map(|s| format!("{:?}", s.code())).unwrap_or_else(|| i18n::t("error.runtime_unknown_code"));
+                let tail = recent.iter().cloned().collect::<Vec<_>>().join("\n");
+                let backup_text = backup
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let msg = if core::is_existing_cert_error(&tail) {
+                    i18n::tf(
+                        "error.cert_existing",
+                        &[
+                            ("code", &code),
+                            ("output", &tail),
+                            ("backup", &backup_text),
+                        ],
+                    )
+                } else {
+                    i18n::tf(
+                        "error.login_incomplete_detail",
+                        &[("code", &code), ("output", &tail)],
+                    )
+                };
+                let _ = tx.send(OpEvent::LoginDone(Err(msg)));
+            };
             loop {
                 match lrx.recv_timeout(Duration::from_millis(400)) {
                     Ok(line) => {
+                        let line = config::redact(&line);
                         if line.contains("https://") {
                             if let Some(url) = extract_url(&line) {
                                 let _ = tx_lines.send(OpEvent::LoginUrl(url));
                             }
                         }
+                        recent.push_back(line);
+                        while recent.len() > 12 {
+                            recent.pop_front();
+                        }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         if let Ok(Some(status)) = child.try_wait() {
-                            if cert.is_file() {
-                                let _ = tx
-                                    .send(OpEvent::LoginDone(Ok(i18n::t("toast.login_complete"))));
-                            } else {
-                                let msg = i18n::tf(
-                                    "error.login_incomplete",
-                                    &[("code", &format!("{:?}", status.code()))],
-                                );
-                                let _ = tx.send(OpEvent::LoginDone(Err(msg)));
-                            }
+                            finish(Some(status), &recent);
                             return;
                         }
                         if Instant::now() > deadline {
                             let _ = child.kill();
+                            if !cert.is_file() {
+                                if let Some(backup) = &backup {
+                                    let _ = cloudflared::restore_cert(backup);
+                                }
+                            }
                             let _ =
                                 tx.send(OpEvent::LoginDone(Err(i18n::t("error.login_timeout"))));
                             return;
                         }
                     }
-                    Err(_) => {
-                        let _ = tx.send(OpEvent::LoginDone(Err(i18n::t("error.login_exited"))));
-                        return;
-                    }
+                    Err(_) => match child.try_wait() {
+                        Ok(Some(status)) => {
+                            finish(Some(status), &recent);
+                            return;
+                        }
+                        Ok(None) => {
+                            if !cert.is_file() {
+                                if let Some(backup) = &backup {
+                                    let _ = cloudflared::restore_cert(backup);
+                                }
+                            }
+                            let msg = i18n::tf(
+                                "error.login_incomplete_detail",
+                                &[
+                                    ("code", &i18n::t("error.runtime_unknown_code")),
+                                    ("output", &recent.iter().cloned().collect::<Vec<_>>().join("\n")),
+                                ],
+                            );
+                            let _ = tx.send(OpEvent::LoginDone(Err(msg)));
+                            return;
+                        }
+                        Err(e) => {
+                            if let Some(backup) = &backup {
+                                let _ = cloudflared::restore_cert(backup);
+                            }
+                            let msg = i18n::tf("error.spawn_cloudflared", &[("error", &e.to_string())]);
+                            let _ = tx.send(OpEvent::LoginDone(Err(msg)));
+                            return;
+                        }
+                    },
                 }
             }
         });
@@ -967,8 +1059,19 @@ impl PanelApp {
         let Some(exe) = self.cf_path() else { return };
         let tx = self.op_tx.clone();
         self.spawn_op(move || {
-            let r = cloudflared::run_capture(&exe, &cloudflared::list_args(), &[])
-                .map(|t| core::parse_tunnel_list(&t));
+            let r = cloudflared::run_capture(&exe, &cloudflared::list_args(), &[]).and_then(
+                |text| {
+                    let list = core::parse_tunnel_list(&text);
+                    if list.is_empty() {
+                        Err(i18n::tf(
+                            "error.list_empty_output",
+                            &[("output", &diagnostic_tail(&text))],
+                        ))
+                    } else {
+                        Ok(list)
+                    }
+                },
+            );
             let _ = tx.send(OpEvent::Tunnels(r));
         });
     }
@@ -993,8 +1096,53 @@ impl PanelApp {
         let tx = self.op_tx.clone();
         self.spawn_op(move || {
             let r = cloudflared::run_capture(&exe, &cloudflared::route_args(&name, &host), &[])
-                .map(|_| i18n::tf("toast.route_added", &[("host", &host), ("name", &name)]));
+                .map(|_| i18n::tf("toast.route_added", &[("host", &host), ("name", &name)]))
+                .map_err(|e| {
+                    if core::is_dns_record_conflict(&e) {
+                        i18n::tf("error.dns_conflict", &[("host", &host)])
+                    } else {
+                        e
+                    }
+                });
             let _ = tx.send(OpEvent::Msg(r));
+        });
+    }
+
+    fn op_route_all(&mut self) {
+        let Some(exe) = self.cf_path() else { return };
+        let Some(profile) = self.cfg.selected().cloned() else { return };
+        let rows: Vec<(String, String)> = profile
+            .local
+            .ingress
+            .iter()
+            .filter(|r| !r.hostname.trim().is_empty() && !r.service.trim().is_empty())
+            .map(|r| (profile.local.tunnel_name.trim().to_string(), r.hostname.trim().to_string()))
+            .collect();
+        let tx = self.op_tx.clone();
+        self.spawn_op(move || {
+            if rows.is_empty() {
+                let _ = tx.send(OpEvent::Msg(Err(i18n::t("error.ingress_empty"))));
+                return;
+            }
+            let mut succeeded = 0usize;
+            for (name, host) in rows {
+                match cloudflared::run_capture(&exe, &cloudflared::route_args(&name, &host), &[]) {
+                    Ok(_) => succeeded += 1,
+                    Err(e) => {
+                        let msg = if core::is_dns_record_conflict(&e) {
+                            i18n::tf("error.dns_conflict", &[("host", &host)])
+                        } else {
+                            e
+                        };
+                        let _ = tx.send(OpEvent::Msg(Err(msg)));
+                        return;
+                    }
+                }
+            }
+            let _ = tx.send(OpEvent::Msg(Ok(i18n::tf(
+                "toast.route_all_added",
+                &[("n", &succeeded.to_string())],
+            ))));
         });
     }
 
@@ -1003,15 +1151,15 @@ impl PanelApp {
         let tx = self.op_tx.clone();
         self.spawn_op(move || {
             let r = cloudflared::run_capture(&exe, &cloudflared::delete_args(&name), &[])
-                .map(|_| i18n::tf("toast.tunnel_deleted", &[("name", &name)]));
-            let _ = tx.send(OpEvent::Msg(r));
+                .map(|_| name.clone());
+            let _ = tx.send(OpEvent::Deleted(r));
         });
     }
 
     fn op_save_local(&mut self, p: &Profile) {
         let Some(exe) = self.cf_path() else { return };
-        if p.local.tunnel_id.trim().is_empty() {
-            self.set_error(i18n::t("error.tunnel_id_missing"));
+        if let Err(e) = cloudflared::validate_local_profile(p) {
+            self.set_error(e);
             return;
         }
         let path = cloudflared::profile_dir(&p.id).join("config.yml");
@@ -1028,6 +1176,25 @@ impl PanelApp {
                         &[("path", &path.display().to_string())],
                     )
                 });
+            let _ = tx.send(OpEvent::Msg(r));
+        });
+    }
+
+    fn op_validate_local(&mut self, p: &Profile) {
+        let Some(exe) = self.cf_path() else { return };
+        if let Err(e) = cloudflared::validate_local_profile(p) {
+            self.set_error(e);
+            return;
+        }
+        let path = cloudflared::profile_dir(&p.id).join("config.yml");
+        if let Err(e) = cloudflared::write_local_config(p, &p.local.tunnel_id, &path) {
+            self.set_error(e);
+            return;
+        }
+        let tx = self.op_tx.clone();
+        self.spawn_op(move || {
+            let r = cloudflared::run_capture(&exe, &cloudflared::ingress_validate_args(&path), &[])
+                .map(|_| i18n::t("toast.local_validated"));
             let _ = tx.send(OpEvent::Msg(r));
         });
     }
@@ -1087,6 +1254,15 @@ impl PanelApp {
         });
     }
 
+    fn op_service_restart(&mut self) {
+        let tx = self.op_tx.clone();
+        self.spawn_op(move || {
+            let r = cloudflared::service_restart()
+                .map(|_| i18n::t("toast.service_restarted"));
+            let _ = tx.send(OpEvent::Service(r));
+        });
+    }
+
     // ---------- 动作 ----------
 
     fn handle(&mut self, act: Act, ctx: &egui::Context) {
@@ -1139,15 +1315,22 @@ impl PanelApp {
             Act::ListTunnels => self.op_list(),
             Act::CreateTunnel(name) => self.op_create(name),
             Act::Route(n, h) => self.op_route(n, h),
+            Act::RouteAll => self.op_route_all(),
             Act::DeleteTunnel(n) => self.op_delete(n),
             Act::SaveLocal => {
                 if let Some(p) = self.cfg.selected().cloned() {
                     self.op_save_local(&p);
                 }
             }
+            Act::ValidateLocal => {
+                if let Some(p) = self.cfg.selected().cloned() {
+                    self.op_validate_local(&p);
+                }
+            }
             Act::Download => self.op_download(),
             Act::ServiceInstall => self.op_service(true),
             Act::ServiceUninstall => self.op_service(false),
+            Act::ServiceRestart => self.op_service_restart(),
             Act::RefreshService => {
                 self.service_state = cloudflared::service_status();
                 self.notify(i18n::t("toast.service_refreshed"));
@@ -1346,6 +1529,7 @@ impl PanelApp {
             ConfirmAction::DeleteProfile(id) => self.handle(Act::DeleteProfile(id), ctx),
             ConfirmAction::DeleteIngress(id, i) => self.handle(Act::DeleteIngress(id, i), ctx),
             ConfirmAction::DeleteTunnel(name) => self.handle(Act::DeleteTunnel(name), ctx),
+            ConfirmAction::ReloginBackup => self.handle(Act::Login, ctx),
             ConfirmAction::ClearLogs => self.handle(Act::ClearLogs, ctx),
             ConfirmAction::UninstallService => self.op_service(false),
             ConfirmAction::Exit => self.quit(ctx),
@@ -1696,8 +1880,9 @@ impl PanelApp {
 
                             let selected = self.cfg.last_profile == id;
                             let pal = theme::palette(self.dark);
+                            let en = i18n::current() == "en-US";
                             ui.horizontal(|ui| {
-                                let width = SIDEBAR_W - 24.0 - 44.0;
+                                let width = ui.available_width();
                                 let (rect, resp) = ui.allocate_exact_size(
                                     egui::vec2(width, 64.0),
                                     egui::Sense::click(),
@@ -1719,16 +1904,28 @@ impl PanelApp {
                                         pal.input,
                                     );
                                 }
+
+                                let rename_label = i18n::t("sidebar.rename");
+                                let btn_w = if en { 64.0 } else { 46.0 };
+                                let btn_rect = egui::Rect::from_min_size(
+                                    egui::pos2(rect.right() - 12.0 - btn_w, rect.top() + 8.0),
+                                    egui::vec2(btn_w, 22.0),
+                                );
+                                let dot_pos = egui::pos2(btn_rect.left() - 12.0, btn_rect.top() + 11.0);
+                                let text_left = rect.min.x + 12.0;
+                                let name_max = if en { 14 } else { 8 };
+                                let host_max = if en { 20 } else { 16 };
+
                                 let painter = ui.painter();
                                 painter.text(
-                                    rect.min + egui::vec2(10.0, 7.0),
+                                    egui::pos2(text_left, rect.top() + 7.0),
                                     egui::Align2::LEFT_TOP,
-                                    elide(&name, 16),
+                                    elide(&name, name_max),
                                     egui::FontId::proportional(14.0),
                                     pal.text,
                                 );
                                 painter.text(
-                                    rect.min + egui::vec2(10.0, 27.0),
+                                    egui::pos2(text_left, rect.top() + 27.0),
                                     egui::Align2::LEFT_TOP,
                                     format!("{} · {}", label, i18n::t(state.label_key())),
                                     egui::FontId::proportional(11.5),
@@ -1736,18 +1933,14 @@ impl PanelApp {
                                 );
                                 if let Some(u) = &url {
                                     painter.text(
-                                        rect.min + egui::vec2(10.0, 45.0),
+                                        egui::pos2(text_left, rect.top() + 45.0),
                                         egui::Align2::LEFT_TOP,
-                                        elide(&host_of(u), 24),
+                                        elide(&host_of(u), host_max),
                                         egui::FontId::proportional(11.0),
                                         theme::accent_text(self.dark),
                                     );
                                 }
-                                painter.circle_filled(
-                                    egui::pos2(rect.right() - 12.0, rect.top() + 14.0),
-                                    4.0,
-                                    state.color(self.dark),
-                                );
+                                painter.circle_filled(dot_pos, 4.0, state.color(self.dark));
                                 if resp.clicked() && !selected {
                                     self.cfg.last_profile = id.clone();
                                     self.token_input = self
@@ -1759,12 +1952,16 @@ impl PanelApp {
                                     self.qr = None;
                                     self.touch();
                                 }
-                                if ui
-                                    .small_button(
-                                        egui::RichText::new(i18n::t("sidebar.rename"))
-                                            .color(pal.text)
-                                            .size(11.5),
+                                let rename_resp = ui.put(
+                                    btn_rect,
+                                    egui::Button::new(
+                                        egui::RichText::new(rename_label).size(11.5).color(pal.text),
                                     )
+                                    .small()
+                                    .fill(pal.input)
+                                    .stroke(egui::Stroke::new(1.0_f32, pal.control_border)),
+                                );
+                                if rename_resp
                                     .on_hover_text(i18n::t("sidebar.rename_tooltip"))
                                     .clicked()
                                 {
@@ -2195,17 +2392,28 @@ impl PanelApp {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.button(i18n::t("service.install")).clicked() {
+                let install_enabled = p.mode != "local";
+                if ui
+                    .add_enabled(install_enabled, egui::Button::new(i18n::t("service.install")))
+                    .clicked()
+                {
                     acts.push(Act::ServiceInstall);
                 }
                 if ui.button(i18n::t("service.uninstall")).clicked() {
                     self.ask_uninstall_service();
                 }
+                if ui.button(i18n::t("service.restart")).clicked() {
+                    acts.push(Act::ServiceRestart);
+                }
                 if !crate::winutil::is_admin() {
                     ui.small(i18n::t("service.uac"));
                 }
             });
+            if p.mode == "local" {
+                ui.small(i18n::t("service.local_install_note"));
+            }
             ui.small(i18n::tf("service.bind_note", &[("name", &p.name)]));
+            ui.small(i18n::t("service.event_viewer"));
         });
 
         ui.add_space(10.0);
@@ -2236,6 +2444,7 @@ impl PanelApp {
                 "local.cert_path",
                 &[("path", &cert.display().to_string())],
             ));
+            ui.small(i18n::t("local.cert_guard"));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if ui
@@ -2246,7 +2455,19 @@ impl PanelApp {
                     })
                     .clicked()
                 {
-                    acts.push(Act::Login);
+                    if logged_in {
+                        self.confirm = Some(ConfirmDialog {
+                            title_key: "confirm.relogin_backup.title",
+                            title_args: Vec::new(),
+                            message_key: "confirm.relogin_backup.message",
+                            message_args: vec![("path".into(), cert.display().to_string())],
+                            message_n: None,
+                            confirm_key: "confirm.relogin_backup.confirm",
+                            action: ConfirmAction::ReloginBackup,
+                        });
+                    } else {
+                        acts.push(Act::Login);
+                    }
                 }
                 if ui.small_button(i18n::t("local.open_dir")).clicked() {
                     acts.push(Act::OpenCertDir);
@@ -2321,6 +2542,18 @@ impl PanelApp {
                     format!("{} / {}", p.local.tunnel_name, p.local.tunnel_id)
                 };
                 ui.small(i18n::tf("local.selected", &[("value", &selected)]));
+                if !p.local.tunnel_id.is_empty() {
+                    let cred = cloudflared::resolve_credentials_path(&p.local.tunnel_id)
+                        .unwrap_or_else(|| cloudflared::credentials_path(&p.local.tunnel_id));
+                    if cred.is_file() {
+                        ui.small(i18n::tf("local.cred_path", &[("path", &cred.display().to_string())]));
+                    } else {
+                        ui.colored_label(
+                            theme::warn(self.dark),
+                            i18n::tf("local.cred_missing", &[("path", &cred.display().to_string())]),
+                        );
+                    }
+                }
                 ui.horizontal(|ui| {
                     let name = p.local.tunnel_name.clone();
                     let del = ui.add_enabled(
@@ -2364,6 +2597,7 @@ impl PanelApp {
                     {
                         p.local.ingress.push(IngressRow {
                             hostname: String::new(),
+                            path: String::new(),
                             service: "http://localhost:8000".into(),
                             no_tls_verify: false,
                             http_host_header: String::new(),
@@ -2385,6 +2619,8 @@ impl PanelApp {
                     ui.horizontal(|ui| {
                         ui.small(i18n::t("ingress.hostname"));
                         ui.add_space(6.0);
+                        ui.small(i18n::t("ingress.path"));
+                        ui.add_space(6.0);
                         ui.small(i18n::t("ingress.service"));
                         ui.add_space(6.0);
                         ui.small(i18n::t("ingress.no_tls"));
@@ -2394,12 +2630,18 @@ impl PanelApp {
                     let host = row.hostname.clone();
                     if wide {
                         ui.horizontal(|ui| {
-                            let host_w = (avail * 0.34).clamp(200.0, 320.0);
-                            let svc_w = (avail - host_w - 190.0).max(240.0);
+                            let host_w = (avail * 0.28).clamp(170.0, 260.0);
+                            let path_w = (avail * 0.18).clamp(110.0, 170.0);
+                            let svc_w = (avail - host_w - path_w - 190.0).max(200.0);
                             ui.add_sized(
                                 [host_w, 28.0],
                                 egui::TextEdit::singleline(&mut row.hostname)
                                     .hint_text("app.example.com"),
+                            );
+                            ui.add_sized(
+                                [path_w, 28.0],
+                                egui::TextEdit::singleline(&mut row.path)
+                                    .hint_text(i18n::t("ingress.path_hint")),
                             );
                             ui.add_sized(
                                 [svc_w, 28.0],
@@ -2423,6 +2665,12 @@ impl PanelApp {
                             [ui.available_width(), 28.0],
                             egui::TextEdit::singleline(&mut row.hostname)
                                 .hint_text("app.example.com"),
+                        );
+                        ui.small(i18n::t("ingress.path"));
+                        ui.add_sized(
+                            [ui.available_width(), 28.0],
+                            egui::TextEdit::singleline(&mut row.path)
+                                .hint_text(i18n::t("ingress.path_hint")),
                         );
                         ui.small(i18n::t("ingress.service"));
                         ui.add_sized(
@@ -2462,6 +2710,12 @@ impl PanelApp {
                     acts.push(Act::SaveLocal);
                 }
                 if ui
+                    .add_enabled(!locked, egui::Button::new(i18n::t("ingress.validate")))
+                    .clicked()
+                {
+                    acts.push(Act::ValidateLocal);
+                }
+                if ui
                     .add_enabled(!locked, egui::Button::new(i18n::t("ingress.route")))
                     .clicked()
                 {
@@ -2475,7 +2729,44 @@ impl PanelApp {
                         }
                     }
                 }
+                if ui
+                    .add_enabled(!locked, egui::Button::new(i18n::t("ingress.route_all")))
+                    .clicked()
+                {
+                    acts.push(Act::RouteAll);
+                }
             });
+        });
+
+        ui.add_space(10.0);
+        theme::card(self.dark).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(i18n::t("service.title")).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(i18n::t("service.refresh")).clicked() {
+                        acts.push(Act::RefreshService);
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.small(i18n::t("service.status"));
+                let color = if self.service_state.is_running() {
+                    theme::success(self.dark)
+                } else if self.service_state.is_not_installed() {
+                    theme::muted_color(ui.ctx())
+                } else {
+                    theme::warn(self.dark)
+                };
+                ui.colored_label(color, self.service_state.label());
+            });
+            ui.horizontal(|ui| {
+                if ui.button(i18n::t("service.restart")).clicked() {
+                    acts.push(Act::ServiceRestart);
+                }
+                ui.small(i18n::t("service.local_install_note"));
+            });
+            ui.small(i18n::t("service.event_viewer"));
         });
 
         ui.add_space(10.0);
@@ -3361,6 +3652,69 @@ fn extract_url(line: &str) -> Option<String> {
     let re = RE.get_or_init(|| regex::Regex::new(r"https://[^\s]+").unwrap());
     re.find(line)
         .map(|m| m.as_str().trim_end_matches([')', ',']).to_string())
+}
+
+fn diagnostic_tail(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let mut tail_lines: Vec<&str> = lines.into_iter().rev().take(12).collect();
+    tail_lines.reverse();
+    config::redact(&tail_lines.join("\n"))
+}
+
+fn diagnostic_hint(detail: &str) -> String {
+    let mut hints = Vec::new();
+    if !detail.contains("Registered tunnel connection") {
+        hints.push(i18n::t("error.edge_network_hint"));
+    }
+    if detail.contains("connection refused") || detail.contains("dial tcp") {
+        hints.push(i18n::t("error.origin_hint"));
+    }
+    if core::looks_like_quic_failure(detail) {
+        hints.push(i18n::t("error.quic_hint"));
+    }
+    if core::is_dns_record_conflict(detail) {
+        hints.push(i18n::t("error.dns_conflict_hint"));
+    }
+    if hints.is_empty() {
+        detail.to_string()
+    } else {
+        format!("{detail}\n{}", hints.join("\n"))
+    }
+}
+
+fn spawn_output_reader<R: std::io::Read + Send + 'static>(reader: R, tx: Sender<Event>) {
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(reader);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            let line = line.trim().to_string();
+            if line.is_empty() {
+                continue;
+            }
+            let log = core::parse_log_line(&line).unwrap_or_else(|| LogLine {
+                level: if line.starts_with("ERR") || line.starts_with("ERROR") {
+                    "error".into()
+                } else if line.starts_with("WRN") || line.starts_with("WARN") {
+                    "warn".into()
+                } else {
+                    "info".into()
+                },
+                message: line,
+                time: String::new(),
+            });
+            if let Some(url) = core::extract_quick_url(&log.message) {
+                let _ = tx.send(Event::Url(url));
+            }
+            if core::is_registered_connection(&log.message) {
+                let _ = tx.send(Event::Connected);
+            }
+            let _ = tx.send(Event::Log(log));
+        }
+    });
 }
 
 fn quick_config_conflict() -> bool {

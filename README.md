@@ -2,7 +2,7 @@
 
 **简体中文** | [English](README.en.md)
 
-一个面向 Windows 的 Cloudflare Tunnel 图形面板：调用 Cloudflare 官方 `cloudflared.exe`，把快速隧道、Token 命名隧道和本地托管隧道的常用操作收进一个约 6 MB 的单文件 EXE，界面支持简体中文与 English。
+一个面向 Windows 的 Cloudflare Tunnel 图形面板：调用 Cloudflare 官方 `cloudflared.exe`，把快速隧道、Token 命名隧道和本地托管隧道的常用操作收进一个约 6 MB 的单文件 EXE，界面支持简体中文与 English。v2.2.4 修复重新登录前旧证书备份、删除隧道后自动刷新、同域名 ingress 规则遮蔽提示，并优化侧栏对齐与改名按钮；首次启动默认浅色主题。
 
 [![Release](https://img.shields.io/github/v/release/loongsg/cf-tunnel-gui?label=release&color=orange)](https://github.com/loongsg/cf-tunnel-gui/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -77,7 +77,7 @@
 
 ## 快速开始
 
-1. 到 [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest) 下载 [`CloudflareTunnelPanel-v2.2.0.exe`](https://github.com/loongsg/cf-tunnel-gui/releases/latest/download/CloudflareTunnelPanel-v2.2.0.exe)。
+1. 到 [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest) 下载 [`CloudflareTunnelPanel-v2.2.4.exe`](https://github.com/loongsg/cf-tunnel-gui/releases/latest/download/CloudflareTunnelPanel-v2.2.4.exe)。
 2. 把 EXE 放到一个可写目录，例如 `D:\CloudflareTunnelPanel\`。
 3. 准备 `cloudflared.exe`：在「设置 → cloudflared 运行文件」点「一键下载官方 cloudflared」，或按下一节手动下载，也可以点「选择…」指定已有文件。
 4. 选择模式、填写参数，点右上角「启动隧道」。
@@ -86,7 +86,7 @@
 
 ## cloudflared 版本与下载
 
-当前验证版本：**2026.11.2**（Windows amd64，截至 2026-11-27 为官方最新版）。
+当前观察到的版本：**2026.11.2**（Windows amd64）。面板按 `cloudflared version` 输出解析版本，未把 cloudflared 内置到面板 EXE。
 
 程序本身不内置 `cloudflared.exe`；首次使用需要单独准备。面板里的「一键下载」直接走 Cloudflare 官方 GitHub Release，不经过第三方。
 
@@ -131,13 +131,13 @@ Invoke-WebRequest `
 
 ### Token 命名隧道
 
-在 Cloudflare Zero Trust 控制台创建隧道，复制 Tunnel Token 粘贴进来。Token 使用 Windows DPAPI 加密后保存在配置里，**换电脑或换用户账户后需要重新粘贴**。
+在 Cloudflare Zero Trust 控制台创建隧道，复制 Tunnel Token 粘贴进来。Token 使用 Windows DPAPI 加密后保存在配置里，**换电脑或换用户账户后需要重新粘贴**。普通启动链路不再把 Token 放在命令行参数中，而是通过官方支持的 `TUNNEL_TOKEN` 环境变量传给 `cloudflared`；日志和错误摘要默认脱敏。
 
 ### 本地托管隧道
 
 1. 「Cloudflare 账号授权」→「浏览器授权登录」，按提示完成登录。
 2. 「命名隧道」里刷新列表，选择已有隧道或新建。
-3. 配置 ingress（域名 → 本地服务），需要时点「为第一条规则加 DNS 路由」。
+3. 配置 ingress（域名 → 本地服务；同域名可填 `/admin` 这类路径做分流），可单独校验配置，或为第一条/全部规则添加 DNS 路由。
 4. 启动隧道。
 
 ## 配置与数据
@@ -160,10 +160,11 @@ profiles/
 ## 安全边界
 
 - 二维码/公网地址就是入口，发给谁等于允许谁访问，请自行加访问控制。
-- `cloudflared service install` 是官方全机唯一的服务，**无法让多条隧道同时以服务方式常驻**。多隧道常驻需要计划任务或自写服务包装，本项目未内置。
+- `cloudflared service install` 是官方全机唯一的服务，**无法让多条隧道同时以服务方式常驻**。多隧道常驻需要计划任务或自写服务包装，本项目未内置；官方服务安装会在本机服务配置中保留远程隧道运行凭据。
 - 同一命名隧道的同一 Token 不建议跑两份：那只是同一条隧道的两个连接器，不会增加入口，还可能互相抢连接。
 - EXE 未做代码签名，首次运行可能触发 SmartScreen；正式分发建议自行签名。
 - 程序不分流、不代理、不修改 `cloudflared` 的传输内容。
+- HTTP 域名/路径分流由 ingress 规则描述；TCP、SSH、数据库等非 HTTP 服务需要按官方文档额外配置，面板当前不把它们伪装成 HTTP 入口。
 
 ## 常见问题
 
@@ -178,6 +179,20 @@ Token 用 Windows DPAPI 加密，只对保存它的 Windows 用户可解密。�
 **提示找不到 cloudflared？**
 
 把 `cloudflared.exe` 放到面板 EXE 同目录，或在「设置 → cloudflared 运行文件」里手动选择/一键下载。路径失效时程序会回退自动探测并提示。
+
+**启动后很快退出，日志显示 `no more connections active and exiting`？**
+
+这表示 `cloudflared` 没有保持与 Cloudflare 边缘网络的活跃连接。面板会自动展开日志并聚合最近 12 条脱敏记录；先按下面顺序区分：
+
+1. **账号/令牌/凭据**：Token 模式确认令牌未被吊销且属于当前隧道；本地模式确认 `cert.pem`、`<tunnel-id>.json` 凭据文件存在、可读且与隧道 UUID 匹配。
+2. **边缘网络/协议**：检查防火墙、代理、VPN 和公司网络是否拦截 QUIC/UDP 7844；可在高级参数里临时把协议改为 `http2` 再试。
+3. **DNS 路由**：本地托管模式需要在 Cloudflare 后台或面板中为域名添加对应隧道的 CNAME；DNS 未添加通常表现为域名 NXDOMAIN/502，不应单独导致所有边缘连接退出。若返回 `code: 1003` 或 `record already exists`，先在 Cloudflare DNS 后台清理同名 A/CNAME 记录，再重新路由。
+4. **本地源站**：确认 `http://localhost:8000` 已监听并有响应。源站不可达会造成访问 502/503，但通常不是边缘连接全部退出的唯一原因。
+5. **协议拦截**：若日志出现 QUIC/UDP 7844 被拦截、`context canceled` 或连接反复退出，可在高级参数中临时把传输协议切换为 `http2`。
+
+**隧道列表刷新后为空？**
+
+面板先解析 JSON 输出，再兼容名称在前/UUID 在前两种表格；如果仍解析为空，错误卡片会附带最近 12 条已脱敏的原始 CLI 输出。请先确认浏览器授权生成的 `cert.pem` 属于当前账号，再在本机命令行执行 `cloudflared tunnel list` 对照原始输出。
 
 **为什么服务模式只能跑一条隧道？**
 
@@ -198,6 +213,8 @@ Linux 交叉编译：
 ```bash
 rustup target add x86_64-pc-windows-gnu
 sudo apt-get install mingw-w64
+# 若工具链已解压到非标准位置，可指定 MINGW_ROOT；脚本会把 $MINGW_ROOT/usr/bin 加到 PATH。
+export MINGW_ROOT=/path/to/mingw-root
 ./scripts/build-windows.sh
 ```
 
@@ -213,6 +230,35 @@ python3 scripts/check-i18n.py
 
 ## 版本更新
 
+### v2.2.4
+
+- 重新登录前检测已有 `cert.pem`，确认后先把旧证书移动到同目录时间戳备份；登录失败且未生成新证书时尽量自动还原，避免被旧证书保护提示卡住。
+- 删除远程隧道成功后自动刷新隧道列表，并清空本地配置中已匹配的隧道名/ID。
+- ingress 保存前检查同域名规则遮蔽：前一条未写路径会匹配全部路径并遮蔽后一条同域名规则；界面文案明确 `path` 是可选正则，示例为 `^/admin$`、`^/kf(/.*)?$`。
+- 侧栏配置卡片统一边距、背景范围和文字对齐；改名按钮改为带边框/背景的短文案按钮，窄卡片下不越界。
+- 全新配置首次启动默认浅色主题；已保存的深色、浅色或跟随系统偏好保持不变。
+- 版本资源更新为 2.2.4.0。
+
+### v2.2.3
+
+- 修复本地托管隧道启动参数顺序：运行级 flag 放在 `run <tunnel-name>` 之前，避免 `cloudflared tunnel run` 把后续参数误判为第二个隧道名。
+- 登录进程退出时保留最近 12 条脱敏输出；未生成 `cert.pem` 时把退出码和尾部日志写入错误卡片，不再只提示“登录进程已退出”。
+- ingress 规则新增可选 `path` 字段，支持同域名按 `/admin`、`/api` 等路径分流；配置文件自动写入 `path` 规则并保留 404 兜底。
+- DNS 路由支持为全部 ingress 规则批量添加；识别 `code: 1003`、A/CNAME 已存在等冲突，并提示先清理后台同名记录。
+- 新增独立「校验配置」入口，保存后调用官方 `cloudflared tunnel ingress validate`；本地页面显示服务状态、重启/重载入口和事件查看器排查提示。
+- 诊断提示补充 QUIC/UDP 7844 拦截后切换 HTTP2、本地源站不可达、DNS 记录冲突等常见原因。
+- 侧栏改名按钮改为紧凑图标按钮，英文窄卡片下不再越界；双语语言包补齐到 310 个对等 key。
+- 版本资源更新为 2.2.3.0。
+
+### v2.2.1
+
+- Token 普通启动链路不再使用 `--token` 命令行参数，改为通过 `TUNNEL_TOKEN` 环境变量传递；日志与错误摘要默认脱敏 JWT/Base64 长串。
+- 启动子进程同时采集 stdout 与 stderr；非 JSON 纯文本行也会进入日志面板，不再静默丢弃。
+- 本地托管启动前预检隧道名、UUID、`cert.pem`、凭据 JSON、凭据可读性/格式和至少一条 ingress 规则；界面显示已定位的凭据路径或缺失警告。
+- 隧道列表解析先尝试 JSON，再回退表格；兼容 UUID 在第一列或第二列，跳过表头、分隔线和空行；解析为空时返回脱敏后的原始 CLI 尾部输出。
+- 创建隧道成功后自动刷新列表；异常退出后自动展开日志、切到当前配置，并聚合最近 12 条脱敏日志，附加边缘网络/本地源站排查提示。
+- 版本资源更新为 2.2.1.0。
+
 ### v2.2.0
 
 - 新增简体中文 / English 双语界面，仍为单文件 EXE。
@@ -222,7 +268,7 @@ python3 scripts/check-i18n.py
 - 新增 `README.en.md`、`docs/i18n.md`、`scripts/check-i18n.py` 和英文界面截图。
 - 版本资源更新为 2.2.0.0。
 
-完整说明见 [Release v2.2.0](https://github.com/loongsg/cf-tunnel-gui/releases/tag/v2.2.0)。
+完整说明见 [Release v2.2.4](https://github.com/loongsg/cf-tunnel-gui/releases/tag/v2.2.4)。
 
 ### v2.1.1
 
@@ -236,8 +282,9 @@ python3 scripts/check-i18n.py
 
 ## 已知限制
 
-- 发布版在 Linux/Wine 下完成了启动、主题切换、配置落盘、便携目录、双实例并行和重命名的验证；Windows 原生托盘、UAC、服务、DPAPI 跨用户、高 DPI 多屏尚未在实机回归。
-- Wine 没有 Windows DNS 解析，真实隧道连通性需在 Windows 上验证。
+- v2.2.4 已完成 i18n 对等检查、Windows GNU 目标 `cargo check`、测试二进制编译、release EXE 交叉编译，并在云环境 Wine 6.0.3 + 虚拟显示器中完成首次浅色主界面、本地托管页面和三条 ingress 规则冒烟截图；未在该环境连接真实 Cloudflare 账号、cloudflared 或公网源站。
+- Windows 原生托盘、UAC、服务安装、DPAPI 跨用户、高 DPI 多屏、真实 Cloudflare 账号连通和长时稳定性仍需实机回归。
+- 官方 `cloudflared service install` 按设计会把远程隧道运行参数写入 Windows 服务配置；本面板普通启动链路已改为环境变量传 Token，但服务安装路径仍受官方命令形态限制，不能把该持久化配置中的 Token 完全移除。
 - 当前只提供简体中文和英语；繁体中文、日语、韩语、俄语、阿拉伯语尚未提供语言包/RTL 布局。
 - 本地托管模式依赖 Cloudflare 账号与域名权限，未登录时只能使用快速隧道。
 

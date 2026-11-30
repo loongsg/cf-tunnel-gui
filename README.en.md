@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | **English**
 
-A Windows GUI for Cloudflare Tunnel. It drives the official `cloudflared.exe` and puts Quick Tunnel, Token Tunnel and locally managed tunnel workflows into one portable, single-file EXE of about 6 MB.
+A Windows GUI for Cloudflare Tunnel. It drives the official `cloudflared.exe` and puts Quick Tunnel, Token Tunnel and locally managed tunnel workflows into one portable, single-file EXE of about 6 MB. v2.2.4 backs up an existing certificate before sign-in, refreshes the tunnel list after deletion, warns about shadowed same-hostname ingress rules, and improves sidebar alignment and the rename button. First launch defaults to a light theme.
 
 [![Release](https://img.shields.io/github/v/release/loongsg/cf-tunnel-gui?label=release&color=orange)](https://github.com/loongsg/cf-tunnel-gui/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -65,7 +65,7 @@ A Windows GUI for Cloudflare Tunnel. It drives the official `cloudflared.exe` an
 
 ## Quick start
 
-1. Download [`CloudflareTunnelPanel-v2.2.0.exe`](https://github.com/loongsg/cf-tunnel-gui/releases/latest/download/CloudflareTunnelPanel-v2.2.0.exe) from [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest).
+1. Download [`CloudflareTunnelPanel-v2.2.4.exe`](https://github.com/loongsg/cf-tunnel-gui/releases/latest/download/CloudflareTunnelPanel-v2.2.4.exe) from [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest).
 2. Put the EXE in a writable folder, for example `D:\CloudflareTunnelPanel\`.
 3. Get `cloudflared.exe`: use **Settings → cloudflared executable → Download official cloudflared**, download it manually below, or choose an existing file.
 4. Pick a mode, fill in the parameters and click **Start tunnel**.
@@ -74,7 +74,7 @@ Verify the release with [`SHA256SUMS.txt`](https://github.com/loongsg/cf-tunnel-
 
 ## cloudflared version and downloads
 
-Validated version: **2026.11.2** (Windows amd64, latest official release as of 2026-11-27).
+Observed version: **2026.11.2** (Windows amd64). The panel parses the `cloudflared version` output and does not bundle cloudflared into the panel EXE.
 
 The panel does not bundle `cloudflared.exe`. The built-in download button uses Cloudflare's official GitHub Release directly.
 
@@ -108,13 +108,13 @@ Enter `http://localhost:8000` or `8000`, start it and the temporary URL plus QR 
 
 ### Token Tunnel
 
-Create a tunnel in the Cloudflare Zero Trust dashboard and paste its Tunnel Token. The Token is encrypted with Windows DPAPI and stored in the config. **Paste it again after moving to another PC or user account.**
+Create a tunnel in the Cloudflare Zero Trust dashboard and paste its Tunnel Token. The Token is encrypted with Windows DPAPI and stored in the config. **Paste it again after moving to another PC or user account.** In the normal startup path, the Token is no longer passed as a command-line argument; it is injected through the official `TUNNEL_TOKEN` environment variable. Logs and error summaries are redacted by default.
 
 ### Locally managed tunnel
 
 1. **Cloudflare account authorization → Sign in with browser**.
 2. Refresh the tunnel list, then select or create a tunnel.
-3. Configure ingress (hostname → local service), and optionally add the DNS route for the first rule.
+3. Configure ingress (hostname → local service; use a path such as `/admin` on the same hostname for path routing). Validate the config independently, or add DNS routes for the first/all rules.
 4. Start the tunnel.
 
 ## Configuration and data
@@ -137,10 +137,11 @@ Only `token_enc` is DPAPI-encrypted. The “export config without tokens” acti
 ## Safety boundaries
 
 - A QR code/public URL is an entry point. Anyone who has it can access the tunnel; add access control yourself.
-- `cloudflared service install` registers one machine-wide service. It **cannot keep multiple tunnels running as a service**. Use Task Scheduler or a custom wrapper for that.
+- `cloudflared service install` registers one machine-wide service. It **cannot keep multiple tunnels running as a service**. Use Task Scheduler or a custom wrapper for that; the official service installation persists the remote-tunnel runtime credentials in the local service configuration.
 - Do not run the same Token twice. That creates two connectors for one tunnel and may fight over connections.
 - The EXE is not code-signed, so SmartScreen may warn on first run. Sign it yourself for distribution.
 - The panel does not proxy, inspect or modify tunnel traffic.
+- HTTP hostname/path routing is described by ingress rules. TCP, SSH, database and other non-HTTP services require extra official configuration; the panel does not pretend they are HTTP entry points.
 
 ## FAQ
 
@@ -155,6 +156,20 @@ DPAPI encryption is tied to the Windows user that saved it. Paste the Token agai
 **cloudflared not found?**
 
 Put `cloudflared.exe` next to the panel EXE, or use **Settings → cloudflared executable** to download or choose it. If a saved path disappears, the panel falls back to auto-detection and shows a notice.
+
+**It exits quickly with `no more connections active and exiting`?**
+
+This means `cloudflared` did not keep active connections to the Cloudflare edge. The panel opens the log area and aggregates the last 12 redacted records. Check in this order:
+
+1. **Account/token/credentials**: for Token mode, confirm the token was not revoked and belongs to this tunnel. For local mode, confirm `cert.pem` and `<tunnel-id>.json` exist, are readable, match the UUID and belong to the account.
+2. **Edge network/protocol**: check firewall, proxy, VPN and corporate-network rules for QUIC/UDP 7844. Temporarily switch the advanced protocol to `http2` to isolate a QUIC block.
+3. **DNS route**: local mode needs a CNAME for the hostname pointing to this tunnel. A missing DNS record usually causes NXDOMAIN/502 and should not by itself close every edge connection. If the result is `code: 1003` or `record already exists`, remove the conflicting A/CNAME record in Cloudflare DNS first, then route again.
+4. **Local origin**: confirm `http://localhost:8000` is listening and responds. An unreachable origin causes 502/503 but is usually not the sole reason all edge connections exit.
+5. **Protocol block**: if the log shows QUIC/UDP 7844 blocked, `context canceled`, or repeated connection exits, temporarily switch the protocol to `http2` in advanced options.
+
+**Why is the tunnel list empty after refresh?**
+
+The parser first tries JSON, then falls back to table output with UUID in either the first or second column. If parsing still returns no entries, the error card shows the last 12 redacted raw CLI lines. Confirm the browser sign-in `cert.pem` belongs to the current account, then compare against manual `cloudflared tunnel list` output.
 
 **Why only one tunnel in service mode?**
 
@@ -175,6 +190,8 @@ Linux cross-compile:
 ```bash
 rustup target add x86_64-pc-windows-gnu
 sudo apt-get install mingw-w64
+# If the toolchain was extracted elsewhere, set MINGW_ROOT; the script adds $MINGW_ROOT/usr/bin to PATH.
+export MINGW_ROOT=/path/to/mingw-root
 ./scripts/build-windows.sh
 ```
 
@@ -190,6 +207,35 @@ python3 scripts/check-i18n.py
 
 ## Changelog
 
+### v2.2.4
+
+- Before sign-in, an existing `cert.pem` is detected and, after confirmation, moved to a timestamped backup in the same folder. If sign-in fails without creating a new certificate, the panel tries to restore the backup automatically.
+- After a remote tunnel is deleted successfully, the tunnel list refreshes automatically and the matching local tunnel name/ID are cleared.
+- Ingress save validation detects shadowing: an earlier rule without a path matches every path on that hostname and shadows later rules for the same hostname. The UI clarifies that `path` is an optional regex, such as `^/admin$` or `^/kf(/.*)?$`.
+- Sidebar profile cards use consistent margins, background extent and text alignment. The rename control is a bordered, filled short-label button that stays inside narrow cards.
+- Fresh configurations now default to a light theme; saved dark, light, or follow-system preferences remain unchanged.
+- Version resource updated to 2.2.4.0.
+
+### v2.2.3
+
+- Fix local-managed tunnel argument ordering: runtime flags now go before `run <tunnel-name>`, so later flags are not mistaken for a second tunnel name.
+- The sign-in thread keeps the last 12 redacted output lines. If `cert.pem` is not created, the error card shows the exit code and tail output instead of only “sign-in process exited”.
+- Ingress rules gain an optional `path` field for same-hostname routing such as `/admin` or `/api`; the generated config keeps the 404 catch-all.
+- DNS routing can batch-add routes for all ingress rules. The panel recognizes `code: 1003` and existing A/CNAME conflicts, and tells you to remove the conflicting dashboard record first.
+- Add a standalone **Validate config** entry that runs the official `cloudflared tunnel ingress validate`. The local page shows service status, a restart/reload entry and Event Viewer troubleshooting guidance.
+- Diagnostics add hints for QUIC/UDP 7844 blocks and HTTP2 fallback, unreachable local origin, and DNS record conflicts.
+- The sidebar rename control is now a compact icon button that no longer overflows narrow English cards. Locale packs are aligned with 310 keys.
+- Version resource updated to 2.2.3.0.
+
+### v2.2.1
+
+- The normal Token startup path no longer uses `--token` on the command line; the token is passed through the supported `TUNNEL_TOKEN` environment variable. JWT/Base64 long strings are redacted in logs and error summaries.
+- Both stdout and stderr are captured; non-JSON plain-text lines still reach the log panel instead of being dropped silently.
+- Local-mode preflight checks tunnel name, UUID, `cert.pem`, credentials JSON, readability/format and at least one ingress rule. The UI shows the resolved credentials path or a missing-file warning.
+- Tunnel-list parsing tries JSON first, then a table that supports UUID in either the first or second column, skipping headers, separators and blank lines. Empty parsing returns redacted raw CLI tail output.
+- The list refreshes automatically after tunnel creation. On unexpected exit the logs open, the current profile is selected, and the last 12 redacted logs are attached with edge-network/origin-origin hints.
+- Version resource updated to 2.2.1.0.
+
 ### v2.2.0
 
 - Added a shared Simplified Chinese / English UI in the same single-file EXE.
@@ -199,12 +245,21 @@ python3 scripts/check-i18n.py
 - Added `README.en.md`, `docs/i18n.md`, `scripts/check-i18n.py` and English screenshots.
 - Version resource updated to 2.2.0.0.
 
-See [Release v2.2.0](https://github.com/loongsg/cf-tunnel-gui/releases/tag/v2.2.0).
+### v2.1.1
+
+- First launch defaulted to dark; settings-page checkboxes stay legible under the dark theme.
+- Ingress hostname/local-service inputs are responsive and no longer squeezed in narrow windows.
+- Delete-profile, delete-ingress, delete-remote-tunnel, clear-logs, uninstall-service and exit-while-running now require a second confirmation.
+- The About page links to the GitHub repository, Releases and Issues.
+- Version resource updated to 2.1.1.0.
+
+See [Release v2.2.4](https://github.com/loongsg/cf-tunnel-gui/releases/tag/v2.2.4).
 
 ## Known limitations
 
-- The release was exercised under Linux/Wine for startup, language switching, dark/light themes, portable folders, single-instance and layout at 1000×780 and 900×580. Native Windows tray, UAC, service installation, DPAPI across users and high-DPI multi-monitor setups still need native regression.
-- Wine has no Windows DNS stack; real tunnel connectivity must be checked on Windows.
+- v2.2.4 passed the i18n parity check, Windows GNU `cargo check`, test-binary compilation, release EXE cross-compilation, and Wine 6.0.3 virtual-display smoke screenshots of the first-launch light main page, local-managed page and three ingress rules. No real Cloudflare account, cloudflared process, origin service or public network was connected in this cloud environment.
+- Native Windows tray, UAC, service installation, DPAPI across users, high-DPI multi-monitor setups, real Cloudflare account connectivity and long-term stability still need native regression.
+- The official `cloudflared service install` writes remote-tunnel runtime parameters into the Windows service configuration by design. The normal startup path already uses an environment variable for the token, but the service-install path remains constrained by the official command form and cannot remove that persisted credential completely.
 - The locally managed mode needs a Cloudflare account and domain permissions.
 - Traditional Chinese, Japanese, Korean, Russian and Arabic are not included yet. RTL layout is reserved but not implemented.
 

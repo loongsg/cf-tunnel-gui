@@ -1,6 +1,7 @@
 //! 配置持久化、依赖路径、敏感字段加密。
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,7 +23,7 @@ pub struct UiCfg {
 impl Default for UiCfg {
     fn default() -> Self {
         Self {
-            theme: "dark".into(),
+            theme: "light".into(),
             language: "auto".into(),
             close_action: "tray".into(),
             start_minimized: false,
@@ -44,6 +45,7 @@ pub struct QuickCfg {
 #[serde(default)]
 pub struct IngressRow {
     pub hostname: String,
+    pub path: String,
     pub service: String,
     pub no_tls_verify: bool,
     pub http_host_header: String,
@@ -55,6 +57,28 @@ pub struct LocalCfg {
     pub tunnel_name: String,
     pub tunnel_id: String,
     pub ingress: Vec<IngressRow>,
+}
+
+/// 返回被同域名前一条“空路径”规则遮蔽的规则序号（1 起）。
+///
+/// cloudflared 按顺序匹配；同域名下前一条未写路径时会匹配全部路径，
+/// 后面同域名的路径规则不会再命中。
+pub fn first_shadowed_ingress(rows: &[IngressRow]) -> Option<(usize, usize)> {
+    let mut first: HashMap<String, usize> = HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        let host = row.hostname.trim().to_lowercase();
+        if host.is_empty() || row.service.trim().is_empty() {
+            continue;
+        }
+        if let Some(&prev) = first.get(&host) {
+            if rows[prev].path.trim().is_empty() {
+                return Some((prev + 1, i + 1));
+            }
+        } else {
+            first.insert(host, i);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -633,11 +657,32 @@ mod tests {
     }
 
     #[test]
+    fn redact_token_in_command_line_and_env() {
+        let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SignaturePart123";
+        let line = format!("cloudflared run --token {token} TUNNEL_TOKEN={token}");
+        let out = redact(&line);
+        assert!(!out.contains(token));
+        assert!(out.contains("***"));
+    }
+
+    #[test]
     fn old_config_without_language_defaults_to_auto() {
         let old: Config =
             serde_json::from_str(r#"{"version":2,"ui":{"theme":"light"},"profiles":[]}"#).unwrap();
         assert_eq!(old.ui.language, "auto");
         assert_eq!(old.ui.theme, "light");
+    }
+
+    #[test]
+    fn fresh_config_defaults_to_light_theme() {
+        assert_eq!(Config::default().ui.theme, "light");
+    }
+
+    #[test]
+    fn saved_dark_theme_is_preserved() {
+        let old: Config =
+            serde_json::from_str(r#"{"version":2,"ui":{"theme":"dark"},"profiles":[]}"#).unwrap();
+        assert_eq!(old.ui.theme, "dark");
     }
 
     #[test]
@@ -647,5 +692,30 @@ mod tests {
         let back: Config = serde_json::from_str(&text).unwrap();
         assert_eq!(back.profiles.len(), 1);
         assert_eq!(back.selected().unwrap().mode, "quick");
+    }
+
+    #[test]
+    fn detects_shadowed_same_hostname_rule() {
+        let rows = vec![
+            IngressRow {
+                hostname: "a.example.com".into(),
+                path: String::new(),
+                service: "http://localhost:8000".into(),
+                no_tls_verify: false,
+                http_host_header: String::new(),
+            },
+            IngressRow {
+                hostname: "a.example.com".into(),
+                path: "^/kf".into(),
+                service: "http://localhost:8080".into(),
+                no_tls_verify: false,
+                http_host_header: String::new(),
+            },
+        ];
+        assert_eq!(first_shadowed_ingress(&rows), Some((1, 2)));
+
+        let mut rows = rows;
+        rows[0].path = "^/admin$".into();
+        assert_eq!(first_shadowed_ingress(&rows), None);
     }
 }
