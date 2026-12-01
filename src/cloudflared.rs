@@ -367,8 +367,8 @@ pub fn run_capture(exe: &str, args: &[String], envs: &[(&str, String)]) -> Resul
     let out = cmd
         .output()
         .map_err(|e| crate::i18n::tf("error.spawn_cloudflared", &[("error", &e.to_string())]))?;
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    let mut text = core::decode_console(&out.stdout);
+    text.push_str(&core::decode_console(&out.stderr));
     if out.status.success() {
         Ok(text)
     } else {
@@ -483,23 +483,28 @@ pub fn ingress_validate_args(path: &Path) -> Vec<String> {
     ]
 }
 
-/// 生成 config.yml（含 catch-all 规则）。
-pub fn write_local_config(profile: &Profile, tunnel_id: &str, path: &Path) -> Result<(), String> {
+/// 生成 config.yml 内容（含 catch-all 规则）。凭据路径与可选日志路径由调用方决定，
+/// 系统服务安装时需要把 `credentials-file` 指向服务目录里的副本。
+pub fn local_config_yaml(
+    profile: &Profile,
+    tunnel_id: &str,
+    creds: &Path,
+    logfile: Option<&Path>,
+) -> String {
     let name = if tunnel_id.trim().is_empty() {
         profile.local.tunnel_name.trim().to_string()
     } else {
         tunnel_id.to_string()
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let creds = resolve_credentials_path(tunnel_id).unwrap_or_else(|| credentials_path(tunnel_id));
     let mut yaml = String::new();
     yaml.push_str(&format!("tunnel: {}\n", yaml_scalar(&name)));
     yaml.push_str(&format!(
         "credentials-file: {}\n",
         yaml_scalar(&creds.to_string_lossy())
     ));
+    if let Some(log) = logfile {
+        yaml.push_str(&format!("logfile: {}\n", yaml_scalar(&log.to_string_lossy())));
+    }
     yaml.push_str("ingress:\n");
     for row in &profile.local.ingress {
         if row.hostname.trim().is_empty() || row.service.trim().is_empty() {
@@ -511,7 +516,8 @@ pub fn write_local_config(profile: &Profile, tunnel_id: &str, path: &Path) -> Re
         ));
         if !row.path.trim().is_empty() {
             let path = row.path.trim();
-            let path = if path.starts_with('/') {
+            // `^/admin$` 这类是正则，不能补前导斜杠，否则会变成 `/^/admin$` 永远匹配不上。
+            let path = if path.starts_with('/') || path.starts_with('^') {
                 path.to_string()
             } else {
                 format!("/{path}")
@@ -536,6 +542,16 @@ pub fn write_local_config(profile: &Profile, tunnel_id: &str, path: &Path) -> Re
         }
     }
     yaml.push_str("  - service: http_status:404\n");
+    yaml
+}
+
+/// 生成 config.yml（含 catch-all 规则）。
+pub fn write_local_config(profile: &Profile, tunnel_id: &str, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let creds = resolve_credentials_path(tunnel_id).unwrap_or_else(|| credentials_path(tunnel_id));
+    let yaml = local_config_yaml(profile, tunnel_id, &creds, None);
     let tmp = path.with_extension("yml.tmp");
     std::fs::write(&tmp, &yaml)
         .map_err(|e| crate::i18n::tf("error.write_config", &[("error", &e.to_string())]))?;
@@ -692,7 +708,11 @@ impl ServiceStatus {
 pub fn service_restart() -> Result<(), String> {
     #[cfg(windows)]
     {
-        let mut stop = Command::new("net");
+        if service_status().is_not_installed() {
+            return Err(crate::i18n::t("error.service_not_installed_restart"));
+        }
+
+        let mut stop = Command::new("sc");
         stop.args(["stop", "cloudflared"]);
         hide_window(&mut stop);
         let stopped = stop.output();
@@ -700,16 +720,20 @@ pub fn service_restart() -> Result<(), String> {
 
         std::thread::sleep(std::time::Duration::from_millis(800));
 
-        let mut start = Command::new("net");
+        let mut start = Command::new("sc");
         start.args(["start", "cloudflared"]);
         hide_window(&mut start);
         let out = start.output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).to_string();
-            let out_text = String::from_utf8_lossy(&out.stdout).to_string();
+        let mut text = core::decode_console(&out.stdout);
+        text.push_str(&core::decode_console(&out.stderr));
+        if !out.status.success() || core::is_service_name_invalid(&text) {
+            let detail = core::tail_lines(&text, 8);
+            if detail.is_empty() || core::is_service_name_invalid(&detail) {
+                return Err(crate::i18n::t("error.service_not_installed_restart"));
+            }
             return Err(crate::i18n::tf(
                 "error.service_restart",
-                &[("output", &[out_text, err].join("\n"))],
+                &[("output", &crate::config::redact(&detail))],
             ));
         }
         Ok(())
@@ -727,7 +751,7 @@ pub fn service_status() -> ServiceStatus {
         cmd.args(["query", "cloudflared"]);
         hide_window(&mut cmd);
         if let Ok(out) = cmd.output() {
-            let text = String::from_utf8_lossy(&out.stdout);
+            let text = core::decode_console(&out.stdout);
             if let Some(state) = core::parse_service_state(&text) {
                 return match state.as_str() {
                     "RUNNING" => ServiceStatus::Running,
@@ -735,8 +759,10 @@ pub fn service_status() -> ServiceStatus {
                     other => ServiceStatus::Other(other.to_string()),
                 };
             }
-            let err = String::from_utf8_lossy(&out.stderr);
-            if err.contains("1060") {
+            let err = core::decode_console(&out.stderr);
+            let mut all = text.clone();
+            all.push_str(&err);
+            if core::is_service_not_installed(&all) {
                 return ServiceStatus::NotInstalled;
             }
         }

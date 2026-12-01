@@ -100,6 +100,8 @@ enum Act {
     ValidateLocal,
     Download,
     ServiceInstall,
+    ServiceInstallLocal,
+    ServiceSyncLocal,
     ServiceUninstall,
     ServiceRestart,
     RefreshService,
@@ -213,6 +215,7 @@ enum ConfirmAction {
     ReloginBackup,
     ClearLogs,
     UninstallService,
+    InstallLocalService,
     Exit,
 }
 
@@ -290,6 +293,10 @@ pub struct PanelApp {
     first_frame: bool,
     settings_view: bool,
     renaming: Option<(String, String)>,
+    /// 托盘唤回后需要跳过 `close_requested` 的帧数，避免“刚显示又被隐藏”。
+    suppress_close: u8,
+    /// 窗口当前是否处于“最小化到托盘”的隐藏状态。
+    hidden: bool,
 
     service_state: cloudflared::ServiceStatus,
     login_url: Option<String>,
@@ -314,6 +321,7 @@ impl PanelApp {
     ) -> Self {
         let dark = resolve_dark(&cfg.ui.theme, &cc.egui_ctx);
         theme::apply(&cc.egui_ctx, dark);
+        crate::tray::set_ctx(&cc.egui_ctx);
         config::ensure_dirs();
         let log_file = open_log_file();
         let autostart = crate::winutil::autostart_enabled();
@@ -353,6 +361,8 @@ impl PanelApp {
             first_frame: true,
             settings_view: false,
             renaming: None,
+            suppress_close: 0,
+            hidden: false,
             service_state,
             login_url: None,
             tunnels: Vec::new(),
@@ -430,6 +440,21 @@ impl PanelApp {
 
     fn set_error(&mut self, msg: impl Into<String>) {
         self.error_msg = Some(msg.into());
+    }
+
+    /// 把主窗口从托盘/隐藏状态拉回前台。
+    ///
+    /// 先让 Win32 直接把窗口显示出来（不依赖 eframe 是否跑帧），
+    /// 再补一次 Viewport 指令同步窗口状态，最后压掉两帧关闭请求。
+    fn restore_window(&mut self, ctx: &egui::Context) {
+        crate::winutil::show_main_window();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if self.hidden {
+            self.hidden = false;
+        }
+        self.suppress_close = 2;
+        ctx.request_repaint();
     }
 
     fn save_now(&mut self) {
@@ -1263,6 +1288,40 @@ impl PanelApp {
         });
     }
 
+    /// 本地托管隧道安装/同步 Windows 服务：仅传递路径与配置，不涉及令牌。
+    fn op_service_local(&mut self, sync_only: bool) {
+        let Some(exe) = self.cf_path() else { return };
+        let Some(p) = self.cfg.selected().cloned() else { return };
+        let dir = crate::winutil::local_service_dir();
+        let cert = cloudflared::cert_path();
+        if !cert.is_file() {
+            self.set_error(i18n::tf(
+                "error.local_service_cert",
+                &[("path", &dir.to_string_lossy())],
+            ));
+            return;
+        }
+        let tunnel_id = p.local.tunnel_id.trim().to_string();
+        if tunnel_id.is_empty() {
+            self.set_error(i18n::t("error.local_service_tunnel"));
+            return;
+        }
+        let creds = cloudflared::resolve_credentials_path(&tunnel_id)
+            .unwrap_or_else(|| cloudflared::credentials_path(&tunnel_id));
+        if !creds.is_file() {
+            self.set_error(i18n::tf(
+                "error.local_service_creds",
+                &[("path", &dir.to_string_lossy())],
+            ));
+            return;
+        }
+        let tx = self.op_tx.clone();
+        self.spawn_op(move || {
+            let r = crate::winutil::elevate_local_service(sync_only, &exe, &p, &cert, &creds);
+            let _ = tx.send(OpEvent::Service(r));
+        });
+    }
+
     // ---------- 动作 ----------
 
     fn handle(&mut self, act: Act, ctx: &egui::Context) {
@@ -1329,6 +1388,8 @@ impl PanelApp {
             }
             Act::Download => self.op_download(),
             Act::ServiceInstall => self.op_service(true),
+            Act::ServiceInstallLocal => self.op_service_local(false),
+            Act::ServiceSyncLocal => self.op_service_local(true),
             Act::ServiceUninstall => self.op_service(false),
             Act::ServiceRestart => self.op_service_restart(),
             Act::RefreshService => {
@@ -1511,6 +1572,20 @@ impl PanelApp {
         });
     }
 
+    /// 安装本地托管隧道的服务前，先说清“会往系统目录写东西 + 要管理员权限”。
+    fn ask_install_local_service(&mut self) {
+        let path = crate::winutil::local_service_dir().to_string_lossy().to_string();
+        self.confirm = Some(ConfirmDialog {
+            title_key: "confirm.install_local_service.title",
+            title_args: Vec::new(),
+            message_key: "confirm.install_local_service.message",
+            message_args: vec![("path".into(), path)],
+            message_n: None,
+            confirm_key: "confirm.install_local_service.confirm",
+            action: ConfirmAction::InstallLocalService,
+        });
+    }
+
     fn ask_exit(&mut self) {
         let n = self.running_count() as i64;
         self.confirm = Some(ConfirmDialog {
@@ -1532,6 +1607,7 @@ impl PanelApp {
             ConfirmAction::ReloginBackup => self.handle(Act::Login, ctx),
             ConfirmAction::ClearLogs => self.handle(Act::ClearLogs, ctx),
             ConfirmAction::UninstallService => self.op_service(false),
+            ConfirmAction::InstallLocalService => self.op_service_local(false),
             ConfirmAction::Exit => self.quit(ctx),
         }
     }
@@ -2392,12 +2468,13 @@ impl PanelApp {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let install_enabled = p.mode != "local";
-                if ui
-                    .add_enabled(install_enabled, egui::Button::new(i18n::t("service.install")))
-                    .clicked()
-                {
-                    acts.push(Act::ServiceInstall);
+                let is_local = p.mode == "local";
+                if ui.button(i18n::t("service.install")).clicked() {
+                    if is_local {
+                        self.ask_install_local_service();
+                    } else {
+                        acts.push(Act::ServiceInstall);
+                    }
                 }
                 if ui.button(i18n::t("service.uninstall")).clicked() {
                     self.ask_uninstall_service();
@@ -2405,12 +2482,25 @@ impl PanelApp {
                 if ui.button(i18n::t("service.restart")).clicked() {
                     acts.push(Act::ServiceRestart);
                 }
+                if is_local && !self.service_state.is_not_installed() {
+                    if ui.button(i18n::t("service.sync_local")).clicked() {
+                        acts.push(Act::ServiceSyncLocal);
+                    }
+                }
                 if !crate::winutil::is_admin() {
                     ui.small(i18n::t("service.uac"));
                 }
             });
             if p.mode == "local" {
                 ui.small(i18n::t("service.local_install_note"));
+                ui.small(i18n::tf(
+                    "service.local_dir_tip",
+                    &[(
+                        "path",
+                        &crate::winutil::local_service_dir().to_string_lossy(),
+                    )],
+                ));
+                ui.small(i18n::t("service.sync_local_tip"));
             }
             ui.small(i18n::tf("service.bind_note", &[("name", &p.name)]));
             ui.small(i18n::t("service.event_viewer"));
@@ -2761,11 +2851,33 @@ impl PanelApp {
                 ui.colored_label(color, self.service_state.label());
             });
             ui.horizontal(|ui| {
+                if ui.button(i18n::t("service.install")).clicked() {
+                    self.ask_install_local_service();
+                }
+                if ui.button(i18n::t("service.uninstall")).clicked() {
+                    self.ask_uninstall_service();
+                }
                 if ui.button(i18n::t("service.restart")).clicked() {
                     acts.push(Act::ServiceRestart);
                 }
-                ui.small(i18n::t("service.local_install_note"));
+                if !self.service_state.is_not_installed()
+                    && ui.button(i18n::t("service.sync_local")).clicked()
+                {
+                    acts.push(Act::ServiceSyncLocal);
+                }
+                if !crate::winutil::is_admin() {
+                    ui.small(i18n::t("service.uac"));
+                }
             });
+            ui.small(i18n::t("service.local_install_note"));
+            ui.small(i18n::tf(
+                "service.local_dir_tip",
+                &[(
+                    "path",
+                    &crate::winutil::local_service_dir().to_string_lossy(),
+                )],
+            ));
+            ui.small(i18n::t("service.sync_local_tip"));
             ui.small(i18n::t("service.event_viewer"));
         });
 
@@ -3283,7 +3395,12 @@ impl eframe::App for PanelApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.exit_requested {
+            if self.suppress_close > 0 {
+                // 刚被托盘拉起来时，系统可能还挂着上一次的关闭请求；
+                // 直接忽略两帧，避免窗口一显示就又被隐藏。
+                self.suppress_close -= 1;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if self.exit_requested {
                 self.shutdown_all();
                 self.save_now();
             } else if self.cfg.ui.close_action == "exit" {
@@ -3297,6 +3414,7 @@ impl eframe::App for PanelApp {
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.hidden = true;
                 self.notify(i18n::t("toast.minimized"));
             }
         }
@@ -3304,25 +3422,28 @@ impl eframe::App for PanelApp {
         while let Ok(a) = self.tray_rx.try_recv() {
             match a {
                 crate::tray::TrayAction::Show => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.restore_window(ctx);
                 }
                 crate::tray::TrayAction::StartLast => {
+                    self.restore_window(ctx);
                     let id = self.cfg.selected_id();
                     self.start(&id);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 }
                 crate::tray::TrayAction::Stop => self.stop_all(),
                 crate::tray::TrayAction::Exit => {
+                    self.restore_window(ctx);
                     if self.running_count() > 0 {
                         self.ask_exit();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     } else {
                         self.quit(ctx);
                     }
                 }
             }
+        }
+
+        if self.hidden {
+            // 窗口隐藏后系统不再发重绘消息，靠心跳保证托盘消息能被及时消费。
+            ctx.request_repaint_after(std::time::Duration::from_millis(400));
         }
 
         self.drain_op_events();

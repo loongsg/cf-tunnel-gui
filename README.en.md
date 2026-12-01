@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | **English**
 
-A Windows GUI for Cloudflare Tunnel. It drives the official `cloudflared.exe` and puts Quick Tunnel, Token Tunnel and locally managed tunnel workflows into one portable, single-file EXE of about 6 MB. v2.2.4 backs up an existing certificate before sign-in, refreshes the tunnel list after deletion, warns about shadowed same-hostname ingress rules, and improves sidebar alignment and the rename button. First launch defaults to a light theme.
+A Windows GUI for Cloudflare Tunnel. It drives the official `cloudflared.exe` and puts Quick Tunnel, Token Tunnel and locally managed tunnel workflows into one portable, single-file EXE of about 6 MB. v2.2.5 fixes the garbled service-restart message, the tray failing to bring the window back, and local-managed tunnels being unable to install as a Windows service; it also stops ingress regex paths from getting a stray leading slash.
 
 [![Release](https://img.shields.io/github/v/release/loongsg/cf-tunnel-gui?label=release&color=orange)](https://github.com/loongsg/cf-tunnel-gui/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -65,7 +65,7 @@ A Windows GUI for Cloudflare Tunnel. It drives the official `cloudflared.exe` an
 
 ## Quick start
 
-1. Download [`CloudflareTunnelPanel-v2.2.4.exe`](https://github.com/loongsg/cf-tunnel-gui/releases/latest/download/CloudflareTunnelPanel-v2.2.4.exe) from [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest).
+1. Download [`CloudflareTunnelPanel-v2.2.5.exe`](https://github.com/loongsg/cf-tunnel-gui/releases/latest/download/CloudflareTunnelPanel-v2.2.5.exe) from [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest).
 2. Put the EXE in a writable folder, for example `D:\CloudflareTunnelPanel\`.
 3. Get `cloudflared.exe`: use **Settings → cloudflared executable → Download official cloudflared**, download it manually below, or choose an existing file.
 4. Pick a mode, fill in the parameters and click **Start tunnel**.
@@ -207,6 +207,17 @@ python3 scripts/check-i18n.py
 
 ## Changelog
 
+### v2.2.5
+
+- "Restart service" now checks the service state first: when the service is not installed it reports "not installed, cannot restart" instead of running `net start`, so the `□` garbage and `NET HELPMSG 2185` are gone.
+- Console output from `net`/`sc` is decoded as UTF-8, then OEM (936 on Simplified Chinese Windows), then ANSI; failures keep only the last few lines and are redacted.
+- Locally managed tunnels can now install as a Windows service in one click: the panel creates `%SystemRoot%\System32\config\systemprofile\.cloudflared`, backs up and copies `cert.pem` and `<Tunnel-ID>.json`, writes a `config.yml` pointing at that directory, runs `cloudflared service install`, sets `ImagePath` through the registry, and starts the service. A separate "Sync credentials to service" button re-copies credentials after a fresh login.
+- Ingress regex paths no longer get a stray leading slash: `^/admin$` used to be written as `/^/admin$` and never matched, which made only the first rule on a hostname work.
+- The tray now restores the window: the tray thread calls Win32 to show the window directly and requests a repaint, with a 400ms heartbeat while hidden, so double-clicking the icon or choosing "Show" works without re-launching the EXE.
+- Version resource updated to 2.2.5.0.
+
+Complete notes: [Release v2.2.5](https://github.com/loongsg/cf-tunnel-gui/releases/tag/v2.2.5).
+
 ### v2.2.4
 
 - Before sign-in, an existing `cert.pem` is detected and, after confirmation, moved to a timestamped backup in the same folder. If sign-in fails without creating a new certificate, the panel tries to restore the backup automatically.
@@ -257,7 +268,7 @@ See [Release v2.2.4](https://github.com/loongsg/cf-tunnel-gui/releases/tag/v2.2.
 
 ## Known limitations
 
-- v2.2.4 passed the i18n parity check, Windows GNU `cargo check`, test-binary compilation, release EXE cross-compilation, and Wine 6.0.3 virtual-display smoke screenshots of the first-launch light main page, local-managed page and three ingress rules. No real Cloudflare account, cloudflared process, origin service or public network was connected in this cloud environment.
+- v2.2.5 passed the i18n parity check (340 keys), Windows GNU `cargo check`, 36 unit tests run under Wine (including GBK decoding with the OEM code page temporarily set to 936), release EXE cross-compilation, and Wine 6.0.3 virtual-display smoke checks: the local-managed service card, the install confirmation dialog, the not-installed restart message, and a direct `--service-install-local` run whose systemprofile staging and generated `config.yml` were inspected. No real Cloudflare account, cloudflared process, origin service or public network was connected in this cloud environment.
 - Native Windows tray, UAC, service installation, DPAPI across users, high-DPI multi-monitor setups, real Cloudflare account connectivity and long-term stability still need native regression.
 - The official `cloudflared service install` writes remote-tunnel runtime parameters into the Windows service configuration by design. The normal startup path already uses an environment variable for the token, but the service-install path remains constrained by the official command form and cannot remove that persisted credential completely.
 - The locally managed mode needs a Cloudflare account and domain permissions.

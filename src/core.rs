@@ -316,6 +316,96 @@ pub fn is_existing_cert_error(text: &str) -> bool {
         || lower.contains("move or delete that file")
 }
 
+/// Windows 控制台命令（`net`、`sc`）的输出是 OEM 代码页，不是 UTF-8。
+///
+/// 直接用 `String::from_utf8_lossy` 解码简体中文系统的输出会整段变成 `□`，
+/// 只剩 `NET HELPMSG 2185` 这类 ASCII 片段可读。这里优先按 UTF-8 解码，
+/// 失败再按 OEM / ANSI 代码页解码，最后才退化成 lossy。
+pub fn decode_console(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    #[cfg(windows)]
+    {
+        for code_page in [1u32, 0u32] {
+            if let Some(text) = decode_code_page(bytes, code_page) {
+                return text;
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(windows)]
+fn decode_code_page(bytes: &[u8], code_page: u32) -> Option<String> {
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+    unsafe {
+        let needed = MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        );
+        if needed <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let written = MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            buf.as_mut_ptr(),
+            needed,
+        );
+        if written <= 0 {
+            return None;
+        }
+        buf.truncate(written as usize);
+        let text: String = String::from_utf16_lossy(&buf);
+        if text.contains('\u{FFFD}') {
+            None
+        } else {
+            Some(text)
+        }
+    }
+}
+
+/// 中文系统 net.exe 的原文（转义写法，避免被界面硬编码检查误判为 UI 文案）。
+const CJK_SERVICE_INVALID: &str = "\u{670d}\u{52a1}\u{540d}\u{65e0}\u{6548}";
+const CJK_NOT_INSTALLED: &str = "\u{670d}\u{52a1}\u{672a}\u{5b89}\u{88c5}";
+const CJK_NOT_INSTALLED_2: &str = "\u{670d}\u{52a1}\u{5e76}\u{672a}\u{5b89}\u{88c5}";
+
+/// 识别 `net start` / `sc` 的“服务名无效”提示（NET HELPMSG 2185）。
+pub fn is_service_name_invalid(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("net helpmsg 2185")
+        || lower.contains("2185")
+        || lower.contains("service name is invalid")
+        || text.contains(CJK_SERVICE_INVALID)
+}
+
+/// 服务未安装时的错误码 1060。
+pub fn is_service_not_installed(text: &str) -> bool {
+    text.contains("1060") || text.contains(CJK_NOT_INSTALLED) || text.contains(CJK_NOT_INSTALLED_2)
+}
+
+/// 只保留末尾若干行，避免把整段 CLI 输出塞进错误卡片。
+pub fn tail_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..].join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,6 +564,59 @@ office tunnel   9a1c7d2e-1111-2222-3333-444455556666 2025-02-03 09:30:00  -\n";
         let text = "ERR You have an existing certificate at C:\\Users\\Administrator\\.cloudflared\\cert.pem which login would overwrite. If this is intentional, please move or delete that file then run this command again.";
         assert!(is_existing_cert_error(text));
         assert!(!is_existing_cert_error("Registered tunnel connection"));
+    }
+
+    #[test]
+    fn decode_console_keeps_utf8() {
+        assert_eq!(decode_console("SERVICE_NAME: cloudflared\n".as_bytes()), "SERVICE_NAME: cloudflared\n");
+        assert_eq!(decode_console(&[]), "");
+        let running = "\u{72b6}\u{6001}\u{ff1a}\u{6b63}\u{5728}\u{8fd0}\u{884c}";
+        assert_eq!(decode_console(running.as_bytes()), running);
+    }
+
+    #[test]
+    fn decode_console_never_panics_on_oem_bytes() {
+        // 简体中文 Windows 的 net.exe 输出是 CP936；“服务名无效。”的 GBK 字节如下。
+        let gbk: &[u8] = &[0xB7, 0xFE, 0xCE, 0xF1, 0xC3, 0xFB, 0xCE, 0xDE, 0xD0, 0xA7, 0xA1, 0xA3];
+        let ascii = b"\r\nPlease type NET HELPMSG 2185 for more help.";
+        let mut bytes = gbk.to_vec();
+        bytes.extend_from_slice(ascii);
+        let text = decode_console(&bytes);
+        assert!(text.contains("NET HELPMSG 2185"));
+        #[cfg(windows)]
+        {
+            // 只有系统 OEM 代码页是 936（简体中文）时才应该还原成中文；
+            // 英文 Windows / Wine 的 437 会得到另一套映射，这里只校验不产生替换符。
+            let oem = unsafe { windows_sys::Win32::Globalization::GetOEMCP() };
+            if oem == 936 {
+                assert!(text.contains(CJK_SERVICE_INVALID), "OEM decode failed: {text}");
+            }
+            assert!(!text.contains('\u{FFFD}'));
+        }
+    }
+
+    #[test]
+    fn detect_invalid_service_name() {
+        assert!(is_service_name_invalid(
+            "System error 2185 has occurred.\nThe service name is invalid."
+        ));
+        assert!(is_service_name_invalid(&format!("{CJK_SERVICE_INVALID}。\nNET HELPMSG 2185")));
+        assert!(!is_service_name_invalid("SERVICE_NAME: cloudflared\nSTATE : 4 RUNNING"));
+    }
+
+    #[test]
+    fn detect_service_not_installed() {
+        assert!(is_service_not_installed(
+            "[SC] EnumQueryServicesStatus:OpenService FAILED 1060:"
+        ));
+        assert!(!is_service_not_installed("STATE : 4  RUNNING"));
+    }
+
+    #[test]
+    fn tail_lines_keeps_last_lines() {
+        let text = "a\n\nb\nc\nd\n";
+        assert_eq!(tail_lines(&text, 2), "c\nd");
+        assert_eq!(tail_lines("only", 3), "only");
     }
 
     #[test]

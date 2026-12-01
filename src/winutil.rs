@@ -46,12 +46,38 @@ pub fn already_running() -> bool {
 pub fn show_main_window() {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     unsafe {
-        if let Some(hwnd) = find_main_window() {
+        let Some(hwnd) = find_main_window() else { return };
+        // 被 `SW_HIDE` 隐藏过的窗口要 `SW_SHOW`，最小化到任务栏的要 `SW_RESTORE`，
+        // 两种状态都走一遍，比只调用其中一个更稳。
+        ShowWindow(hwnd, SW_SHOW);
+        if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
-            SetForegroundWindow(hwnd);
         }
+        // TOPMOST → NOTOPMOST 是提升 `SetForegroundWindow` 成功率的常见做法：
+        // 前台锁定时，前一次置顶会先夺取焦点，后一次再恢复普通层级。
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        );
+        SetForegroundWindow(hwnd);
+        BringWindowToTop(hwnd);
     }
 }
+
 
 /// 单实例查找必须覆盖所有已注册语言标题，不能写死中文。
 #[cfg(windows)]
@@ -199,20 +225,43 @@ pub fn set_autostart(_enabled: bool) -> Result<(), String> {
 
 pub const ARG_SERVICE_INSTALL: &str = "--service-install";
 pub const ARG_SERVICE_UNINSTALL: &str = "--service-uninstall";
+pub const ARG_SERVICE_INSTALL_LOCAL: &str = "--service-install-local";
+pub const ARG_SERVICE_SYNC_LOCAL: &str = "--service-sync-local";
+
+/// Windows 服务的运行账户是 LocalSystem，它的 profile 目录固定在这里；
+/// 官方文档要求把 cert.pem 与 `<Tunnel-ID>.json` 放进该目录。
+#[cfg(windows)]
+pub fn local_service_dir() -> std::path::PathBuf {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    std::path::Path::new(&root)
+        .join("System32")
+        .join("config")
+        .join("systemprofile")
+        .join(".cloudflared")
+}
+
+#[cfg(not(windows))]
+pub fn local_service_dir() -> std::path::PathBuf {
+    std::path::PathBuf::new()
+}
 
 #[cfg(windows)]
 pub fn service_helper_if_requested() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let install = args.iter().any(|a| a == ARG_SERVICE_INSTALL);
     let uninstall = args.iter().any(|a| a == ARG_SERVICE_UNINSTALL);
-    if !install && !uninstall {
+    let install_local = args.iter().any(|a| a == ARG_SERVICE_INSTALL_LOCAL);
+    let sync_local = args.iter().any(|a| a == ARG_SERVICE_SYNC_LOCAL);
+    if !install && !uninstall && !install_local && !sync_local {
         return None;
     }
     let cf = std::env::var("CFP_CLOUDFLARED").unwrap_or_default();
     let token = std::env::var("CFP_TUNNEL_TOKEN").unwrap_or_default();
     let result_file = std::env::var("CFP_RESULT_FILE").unwrap_or_default();
 
-    let result = if cf.trim().is_empty() {
+    let result = if install_local || sync_local {
+        install_local_service(&cf, sync_local)
+    } else if cf.trim().is_empty() {
         Err(crate::i18n::t("error.cloudflared_path_missing"))
     } else if install {
         if token.trim().is_empty() {
@@ -241,49 +290,199 @@ pub fn service_helper_if_requested() -> Option<i32> {
     None
 }
 
-/// 以管理员身份执行服务安装/卸载，并等待结果。
+/// 备份同名文件后复制，避免覆盖已有内容后无法回退。
 #[cfg(windows)]
-pub fn elevate_service(install: bool, cloudflared: &str, token: &str) -> Result<String, String> {
+fn copy_with_backup(src: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    if dest.exists() {
+        let bak = std::path::PathBuf::from(format!("{}.bak", dest.to_string_lossy()));
+        let _ = std::fs::remove_file(&bak);
+        std::fs::rename(dest, &bak).map_err(|e| {
+            crate::i18n::tf("error.service_dir", &[("error", &e.to_string())])
+        })?;
+    }
+    std::fs::copy(src, dest)
+        .map(|_| ())
+        .map_err(|e| crate::i18n::tf("error.service_dir", &[("error", &e.to_string())]))
+}
+
+/// 用注册表 API 直接写 `ImagePath`，避免 `sc config` 的引号与空格转义坑。
+#[cfg(windows)]
+fn set_service_image_path(cloudflared: &str, config: &std::path::Path) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::*;
+    let sub = wide("SYSTEM\\CurrentControlSet\\Services\\cloudflared");
+    let value_name = wide("ImagePath");
+    let cmdline = format!(
+        "\"{}\" --config=\"{}\" tunnel run",
+        cloudflared,
+        config.to_string_lossy()
+    );
+    let data: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) != 0 {
+            return Err(crate::i18n::t("error.service_registry_open"));
+        }
+        let rc = RegSetValueExW(
+            hkey,
+            value_name.as_ptr(),
+            0,
+            REG_EXPAND_SZ,
+            data.as_ptr() as *const u8,
+            (data.len() * 2) as u32,
+        );
+        let _ = RegCloseKey(hkey);
+        if rc != 0 {
+            return Err(crate::i18n::tf(
+                "error.service_registry_write",
+                &[("code", &rc.to_string())],
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 本地托管隧道的服务安装：按官方文档把凭据复制到 systemprofile、生成 config.yml、
+/// 安装服务、改写 ImagePath，最后启动服务。
+#[cfg(windows)]
+fn install_local_service(cf: &str, sync_only: bool) -> Result<String, String> {
+    if cf.trim().is_empty() {
+        return Err(crate::i18n::t("error.cloudflared_path_missing"));
+    }
+    let profile_json = std::env::var("CFP_LOCAL_PROFILE").unwrap_or_default();
+    let cert_src = std::env::var("CFP_CERT_SRC").unwrap_or_default();
+    let creds_src = std::env::var("CFP_CREDS_SRC").unwrap_or_default();
+    let tunnel_id = std::env::var("CFP_TUNNEL_ID").unwrap_or_default();
+
+    let profile: crate::config::Profile = serde_json::from_str(&profile_json)
+        .map_err(|e| crate::i18n::tf("error.local_service_profile", &[("error", &e.to_string())]))?;
+
+    let dir = local_service_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| crate::i18n::tf("error.service_dir", &[("error", &e.to_string())]))?;
+
+    let cert_dest = dir.join("cert.pem");
+    let cert_path = std::path::Path::new(cert_src.trim());
+    if cert_src.trim().is_empty() || !cert_path.is_file() {
+        return Err(crate::i18n::tf(
+            "error.local_service_cert",
+            &[("path", &cert_dest.to_string_lossy())],
+        ));
+    }
+    copy_with_backup(cert_path, &cert_dest)?;
+
+    let creds_path = std::path::Path::new(creds_src.trim());
+    if tunnel_id.trim().is_empty() || creds_src.trim().is_empty() || !creds_path.is_file() {
+        return Err(crate::i18n::tf(
+            "error.local_service_creds",
+            &[("path", &dir.to_string_lossy())],
+        ));
+    }
+    let creds_dest = dir.join(format!("{}.json", tunnel_id.trim()));
+    copy_with_backup(creds_path, &creds_dest)?;
+
+    let config = dir.join("config.yml");
+    let yaml = crate::cloudflared::local_config_yaml(
+        &profile,
+        tunnel_id.trim(),
+        &creds_dest,
+        Some(&dir.join("cloudflared.log")),
+    );
+    std::fs::write(&config, yaml)
+        .map_err(|e| crate::i18n::tf("error.service_dir", &[("error", &e.to_string())]))?;
+
+    // 先校验 ingress，避免服务装好了却因为配置写错反复重启。
+    crate::cloudflared::run_capture(
+        cf,
+        &[
+            "tunnel".into(),
+            "ingress".into(),
+            "validate".into(),
+            "--config".into(),
+            config.to_string_lossy().to_string(),
+        ],
+        &[],
+    )
+    .map_err(|e| {
+        crate::i18n::tf(
+            "error.local_service_step",
+            &[
+                ("step", &crate::i18n::t("service.step_validate")),
+                ("output", &crate::config::redact(&e)),
+            ],
+        )
+    })?;
+
+    let status = crate::cloudflared::service_status();
+    if status.is_not_installed() {
+        if sync_only {
+            return Err(crate::i18n::t("error.service_not_installed_restart"));
+        }
+        crate::cloudflared::run_capture(cf, &["service".into(), "install".into()], &[]).map_err(
+            |e| {
+                crate::i18n::tf(
+                    "error.local_service_step",
+                    &[
+                        ("step", &crate::i18n::t("service.step_install")),
+                        ("output", &crate::config::redact(&e)),
+                    ],
+                )
+            },
+        )?;
+    }
+    set_service_image_path(cf, &config)?;
+    crate::cloudflared::service_restart()?;
+
+    Ok(if sync_only {
+        crate::i18n::tf(
+            "service.local_sync_success",
+            &[("path", &config.to_string_lossy())],
+        )
+    } else {
+        crate::i18n::tf(
+            "service.local_install_success",
+            &[("path", &config.to_string_lossy())],
+        )
+    })
+}
+
+/// 以管理员身份拉起本体执行服务安装/卸载，并读取 `service-result.json` 回传结果。
+#[cfg(windows)]
+fn run_elevated(arg: &str) -> Result<std::path::PathBuf, String> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let result_file = crate::config::config_dir().join("service-result.json");
     let _ = std::fs::remove_file(&result_file);
-
-    std::env::set_var("CFP_CLOUDFLARED", cloudflared);
-    std::env::set_var("CFP_TUNNEL_TOKEN", token);
     std::env::set_var("CFP_RESULT_FILE", result_file.to_string_lossy().to_string());
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let op = wide("runas");
     let file = wide(&exe.to_string_lossy());
-    let arg = wide(if install {
-        ARG_SERVICE_INSTALL
-    } else {
-        ARG_SERVICE_UNINSTALL
-    });
-
+    let a = wide(arg);
     let rc = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             op.as_ptr(),
             file.as_ptr(),
-            arg.as_ptr(),
+            a.as_ptr(),
             std::ptr::null(),
             SW_SHOWNORMAL,
         )
     };
-    std::env::remove_var("CFP_TUNNEL_TOKEN");
     if (rc as isize) <= 32 {
         return Err(crate::i18n::tf(
             "error.elevate_failed",
             &[("code", &(rc as isize).to_string())],
         ));
     }
+    Ok(result_file)
+}
 
+#[cfg(windows)]
+fn wait_result(result_file: &std::path::Path) -> Result<String, String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     while std::time::Instant::now() < deadline {
-        if let Ok(text) = std::fs::read_to_string(&result_file) {
+        if let Ok(text) = std::fs::read_to_string(result_file) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                 let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
                 let unknown = crate::i18n::t("error.unknown_result");
@@ -292,7 +491,7 @@ pub fn elevate_service(install: bool, cloudflared: &str, token: &str) -> Result<
                     .and_then(|m| m.as_str())
                     .unwrap_or(&unknown)
                     .to_string();
-                let _ = std::fs::remove_file(&result_file);
+                let _ = std::fs::remove_file(result_file);
                 return if ok { Ok(msg) } else { Err(msg) };
             }
         }
@@ -301,7 +500,70 @@ pub fn elevate_service(install: bool, cloudflared: &str, token: &str) -> Result<
     Err(crate::i18n::t("error.service_timeout"))
 }
 
+#[cfg(windows)]
+pub fn elevate_service(install: bool, cloudflared: &str, token: &str) -> Result<String, String> {
+    std::env::set_var("CFP_CLOUDFLARED", cloudflared);
+    std::env::set_var("CFP_TUNNEL_TOKEN", token);
+    let launched = run_elevated(if install {
+        ARG_SERVICE_INSTALL
+    } else {
+        ARG_SERVICE_UNINSTALL
+    });
+    std::env::remove_var("CFP_TUNNEL_TOKEN");
+    std::env::remove_var("CFP_CLOUDFLARED");
+    let result_file = launched?;
+    wait_result(&result_file)
+}
+
 #[cfg(not(windows))]
 pub fn elevate_service(_install: bool, _cloudflared: &str, _token: &str) -> Result<String, String> {
+    Err(crate::i18n::t("error.windows_only"))
+}
+
+/// 本地托管隧道的服务安装/凭据同步（同样走提权）。
+#[cfg(windows)]
+pub fn elevate_local_service(
+    sync_only: bool,
+    cloudflared: &str,
+    profile: &crate::config::Profile,
+    cert: &std::path::Path,
+    creds: &std::path::Path,
+) -> Result<String, String> {
+    // 只把安装需要的字段传过去，不携带任何令牌。
+    let mut safe = profile.clone();
+    safe.token_enc = String::new();
+    let profile_json = serde_json::to_string(&safe).map_err(|e| e.to_string())?;
+
+    std::env::set_var("CFP_CLOUDFLARED", cloudflared);
+    std::env::set_var("CFP_LOCAL_PROFILE", profile_json);
+    std::env::set_var("CFP_CERT_SRC", cert.to_string_lossy().to_string());
+    std::env::set_var("CFP_CREDS_SRC", creds.to_string_lossy().to_string());
+    std::env::set_var("CFP_TUNNEL_ID", profile.local.tunnel_id.trim());
+    let launched = run_elevated(if sync_only {
+        ARG_SERVICE_SYNC_LOCAL
+    } else {
+        ARG_SERVICE_INSTALL_LOCAL
+    });
+    for key in [
+        "CFP_CLOUDFLARED",
+        "CFP_LOCAL_PROFILE",
+        "CFP_CERT_SRC",
+        "CFP_CREDS_SRC",
+        "CFP_TUNNEL_ID",
+    ] {
+        std::env::remove_var(key);
+    }
+    let result_file = launched?;
+    wait_result(&result_file)
+}
+
+#[cfg(not(windows))]
+pub fn elevate_local_service(
+    _sync_only: bool,
+    _cloudflared: &str,
+    _profile: &crate::config::Profile,
+    _cert: &std::path::Path,
+    _creds: &std::path::Path,
+) -> Result<String, String> {
     Err(crate::i18n::t("error.windows_only"))
 }

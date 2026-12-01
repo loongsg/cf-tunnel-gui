@@ -12,8 +12,30 @@ pub enum TrayAction {
 }
 
 static SENDER: OnceLock<Mutex<Option<Sender<TrayAction>>>> = OnceLock::new();
+static REPAINTER: OnceLock<Mutex<Option<eframe::egui::Context>>> = OnceLock::new();
 #[cfg(windows)]
 static TRAY_HWND: OnceLock<isize> = OnceLock::new();
+
+/// 注册 egui 上下文，用于在托盘线程里主动唤醒一次重绘。
+///
+/// 窗口隐藏后 Windows 不再产生重绘消息，eframe 就不会继续跑帧，`tray_rx` 也就
+/// 永远没人消费——这是“托盘点了没反应”的根因。所以托盘动作必须自己触发重绘。
+pub fn set_ctx(ctx: &eframe::egui::Context) {
+    if let Some(slot) = REPAINTER.get() {
+        *slot.lock().unwrap() = Some(ctx.clone());
+        return;
+    }
+    *REPAINTER.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(ctx.clone());
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn request_repaint() {
+    if let Some(slot) = REPAINTER.get() {
+        if let Some(ctx) = slot.lock().unwrap().as_ref() {
+            ctx.request_repaint();
+        }
+    }
+}
 
 #[cfg(windows)]
 pub fn spawn(tx: Sender<TrayAction>) {
@@ -103,11 +125,16 @@ fn to_wide(s: &str) -> Vec<u16> {
 
 #[cfg(windows)]
 fn send(action: TrayAction) {
+    // 1) 直接在托盘线程里把窗口拉起来：不依赖 eframe 是否会跑帧。
+    crate::winutil::show_main_window();
+    // 2) 再投递给主线程，让应用状态（隐藏标志、退出确认等）跟着一致。
     if let Some(slot) = SENDER.get() {
         if let Some(tx) = slot.lock().unwrap().as_ref() {
             let _ = tx.send(action);
         }
     }
+    // 3) 窗口隐藏时没有重绘消息，必须显式请求一帧，否则主线程收不到消息。
+    request_repaint();
 }
 
 #[cfg(windows)]
