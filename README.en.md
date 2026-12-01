@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | **English**
 
-A Windows GUI for Cloudflare Tunnel. It drives the official `cloudflared.exe` and puts Quick Tunnel, Token Tunnel and locally managed tunnel workflows into one portable, single-file EXE of about 6 MB. v2.2.6 fixes four issues reported on real machines: the service failing to start with "the system cannot find the file specified" (ImagePath used to be relative), the service card not refreshing after a failure, the tray Exit leaving a blank window, and the close button being ignored for 1-2 seconds after the tray restores the window.
+A Windows GUI for Cloudflare Tunnel. It drives the official `cloudflared.exe` and puts Quick Tunnel, Token Tunnel and locally managed tunnel workflows into one portable, single-file EXE of about 6 MB. v2.2.7 makes "who is running this tunnel" explicit: the service card can start/stop the service, and its state is shared with the sidebar and header; when the service belongs to another profile the panel warns instead of fighting it; each page explains what it does and where to configure it; logs restore the last 300 lines from the previous run; Event Viewer, the service log, `tunnel info`, `ingress rule` and `cleanup` are one click away.
 
 [![Release](https://img.shields.io/github/v/release/loongsg/cf-tunnel-gui?label=release&color=orange)](https://github.com/loongsg/cf-tunnel-gui/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -24,6 +24,19 @@ A Windows GUI for Cloudflare Tunnel. It drives the official `cloudflared.exe` an
 - Quick Tunnel: one command gives you a temporary `*.trycloudflare.com` URL, useful for demos.
 - Token Tunnel: paste a Tunnel Token generated in the Cloudflare dashboard and use the hostname bound to that tunnel.
 - Locally managed tunnel: sign in through the browser, create/select a tunnel, edit ingress rules, create DNS routes, then run it with the local `cloudflared`.
+
+**One source of truth for service state**
+
+- Start/stop buttons on the service card; admins run them directly, others get a UAC prompt.
+- Service ownership is stored in the registry and shown on the card. If it belongs to another profile, restart/sync/stop/uninstall are disabled with an explanation, and installing asks before overwriting.
+- Sidebar, header and service card share one carrier: a running service shows "Service running" and the header turns into "Stop service", so you cannot accidentally spawn a second connector.
+
+**Guidance and diagnostics**
+
+- Token and local pages start with a short "what this page does / where to configure" card plus official doc links.
+- Open Event Viewer in one click, read the last 20 cloudflared events, or open the service log file directly.
+- Logs restore the previous run's last 300 lines in grey with a `history` tag; you can switch to "this run only". Clear affects the view only, and there is an "Open log folder" button.
+- The local page exposes `tunnel info`, `ingress rule` (which rule a URL matches) and `tunnel cleanup` (with confirmation).
 
 **Multiple profiles and parallel tunnels**
 

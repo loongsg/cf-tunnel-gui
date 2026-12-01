@@ -429,6 +429,153 @@ pub fn service_error_code(text: &str) -> Option<u32> {
     Some(code)
 }
 
+/// 服务 `ImagePath` 的两种已知形态。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServiceImage {
+    /// Token 命名隧道：命令行里有 `--token`，能解出隧道 ID 就带上。
+    Token { tunnel_id: Option<String> },
+    /// 本地托管隧道：命令行里有 `--config=`，值是配置文件路径。
+    Local { config_path: String },
+    Unknown,
+}
+
+/// 判断服务实际注册的命令行属于哪种隧道。
+///
+/// 只认两种特征：`--token <值>` 与 `--config=<路径>`；其余一律 Unknown，
+/// 不猜、不把无法识别的命令行当成某条配置。
+pub fn classify_service_image_path(image: &str) -> ServiceImage {
+    let args = split_command_line(image);
+    let mut token: Option<String> = None;
+    let mut config: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--token" {
+            token = args.get(i + 1).cloned();
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--token=") {
+            token = Some(v.to_string());
+        } else if a == "--config" {
+            config = args.get(i + 1).cloned();
+            i += 2;
+            continue;
+        } else if let Some(v) = a.strip_prefix("--config=") {
+            config = Some(v.to_string());
+        }
+        i += 1;
+    }
+    if let Some(t) = token {
+        return ServiceImage::Token {
+            tunnel_id: token_tunnel_id(&t),
+        };
+    }
+    if let Some(c) = config {
+        if !c.trim().is_empty() {
+            return ServiceImage::Local { config_path: c };
+        }
+    }
+    ServiceImage::Unknown
+}
+
+/// 极简命令行切分：支持双引号，只用于解析 `ImagePath`。
+fn split_command_line(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for ch in text.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// 解 base64url（可带/不带 padding），失败返回 None。
+pub fn decode_base64url(text: &str) -> Option<Vec<u8>> {
+    let mut buf = [0u8; 4];
+    let mut out: Vec<u8> = Vec::new();
+    let mut n = 0usize;
+    for ch in text.bytes() {
+        let v = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        buf[n] = v;
+        n += 1;
+        if n == 4 {
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            out.push((buf[1] << 4) | (buf[2] >> 2));
+            out.push((buf[2] << 6) | buf[3]);
+            n = 0;
+        }
+    }
+    match n {
+        2 => out.push((buf[0] << 2) | (buf[1] >> 4)),
+        3 => {
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            out.push((buf[1] << 4) | (buf[2] >> 2));
+        }
+        _ => {}
+    }
+    Some(out)
+}
+
+/// 从隧道 token 里取隧道 ID（payload 的 `t` 字段）。不碰 `s`（密钥）字段。
+pub fn token_tunnel_id(token: &str) -> Option<String> {
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let payload = token.split('.').next()?;
+    let bytes = decode_base64url(payload)?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let id = v.get("t")?.as_str()?.trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+/// 从 `config.yml` 里读 `tunnel:` 的值（配置里可能写隧道名或 UUID）。
+pub fn yaml_tunnel_name(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("tunnel:") else {
+            continue;
+        };
+        let mut v = rest.trim();
+        if let Some((head, _)) = v.split_once(" #") {
+            v = head.trim();
+        }
+        let v = v.trim_matches(|c| c == '"' || c == '\'');
+        if v.is_empty() {
+            return None;
+        }
+        return Some(v.to_string());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,5 +820,66 @@ office tunnel   9a1c7d2e-1111-2222-3333-444455556666 2025-02-03 09:30:00  -\n";
         assert_eq!(parse_service_state(out).as_deref(), Some("RUNNING"));
         let stopped = "STATE : 1  STOPPED";
         assert_eq!(parse_service_state(stopped).as_deref(), Some("STOPPED"));
+    }
+
+    #[test]
+    fn token_id_from_payload() {
+        // 假 token：payload 为 {"a":"accttag","t":"3ed4e441-...","s":"secret"}。
+        let token = "eyJhIjoiYWNjdHRhZyIsInQiOiIzZWQ0ZTQ0MS1mMDQ1LTQ5MzYtYTI0ZS0wY2UzMGE2ZDliZDYiLCJzIjoic2VjcmV0In0";
+        assert_eq!(
+            token_tunnel_id(token).as_deref(),
+            Some("3ed4e441-f045-4936-a24e-0ce30a6d9bd6")
+        );
+        assert_eq!(token_tunnel_id(&format!("{token}.sig")), Some("3ed4e441-f045-4936-a24e-0ce30a6d9bd6".into()));
+        assert!(token_tunnel_id("").is_none());
+        assert!(token_tunnel_id("not-base64!!").is_none());
+        assert!(token_tunnel_id("eyJhIjoiYWNjdHRhZyJ9").is_none());
+    }
+
+    #[test]
+    fn base64url_roundtrip() {
+        let bytes = decode_base64url("aGVsbG8").unwrap();
+        assert_eq!(bytes, b"hello");
+        assert_eq!(decode_base64url("aGVsbG8=").unwrap(), b"hello");
+        assert!(decode_base64url("aGVsbG8-_").is_some());
+    }
+
+    #[test]
+    fn classify_image_path_token_and_config() {
+        let token = "eyJhIjoiYWNjdHRhZyIsInQiOiIzZWQ0ZTQ0MS1mMDQ1LTQ5MzYtYTI0ZS0wY2UzMGE2ZDliZDYiLCJzIjoic2VjcmV0In0";
+        let cmd = format!("\"C:\\Tools\\cloudflared.exe\" --token {token} tunnel run");
+        match classify_service_image_path(&cmd) {
+            ServiceImage::Token { tunnel_id } => {
+                assert_eq!(tunnel_id.as_deref(), Some("3ed4e441-f045-4936-a24e-0ce30a6d9bd6"))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let cfg = "\"C:\\Tools\\cloudflared.exe\" --config=\"C:\\Windows\\System32\\config\\systemprofile\\.cloudflared\\config.yml\" tunnel run";
+        assert_eq!(
+            classify_service_image_path(cfg),
+            ServiceImage::Local {
+                config_path: "C:\\Windows\\System32\\config\\systemprofile\\.cloudflared\\config.yml".into()
+            }
+        );
+        let alt = "cloudflared.exe --config C:\\x\\config.yml tunnel run";
+        match classify_service_image_path(alt) {
+            ServiceImage::Local { config_path } => assert_eq!(config_path, "C:\\x\\config.yml"),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            classify_service_image_path("C:\\Tools\\cloudflared.exe tunnel run"),
+            ServiceImage::Unknown
+        );
+    }
+
+    #[test]
+    fn yaml_tunnel_name_parse() {
+        let yaml = "tunnel: 3ed4e441-f045-4936-a24e-0ce30a6d9bd6\ncredentials-file: C:\\x\\3ed4e441.json\ningress:\n";
+        assert_eq!(
+            yaml_tunnel_name(yaml).as_deref(),
+            Some("3ed4e441-f045-4936-a24e-0ce30a6d9bd6")
+        );
+        assert_eq!(yaml_tunnel_name("tunnel: \"office\" # note\n").as_deref(), Some("office"));
+        assert!(yaml_tunnel_name("credentials-file: x\n").is_none());
     }
 }

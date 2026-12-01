@@ -700,6 +700,13 @@ impl ServiceStatus {
     pub fn is_not_installed(&self) -> bool {
         matches!(self, ServiceStatus::NotInstalled)
     }
+    /// 只有明确读到 RUNNING/STOPPED/其他状态才算已安装；Unknown 不算。
+    pub fn is_installed(&self) -> bool {
+        matches!(
+            self,
+            ServiceStatus::Running | ServiceStatus::Stopped | ServiceStatus::Other(_)
+        )
+    }
     pub fn label(&self) -> String {
         match self {
             ServiceStatus::NotInstalled => crate::i18n::t("service.not_installed"),
@@ -757,6 +764,148 @@ pub fn service_restart() -> Result<(), String> {
     {
         Err(crate::i18n::t("error.windows_only"))
     }
+}
+
+/// 启动已安装的 Windows 服务（不重建服务）。
+pub fn service_start() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if service_status().is_not_installed() {
+            return Err(crate::i18n::t("error.service_not_installed_restart"));
+        }
+        let mut start = Command::new("sc");
+        start.args(["start", "cloudflared"]);
+        hide_window(&mut start);
+        let out = start.output().map_err(|e| e.to_string())?;
+        let mut text = core::decode_console(&out.stdout);
+        text.push_str(&core::decode_console(&out.stderr));
+        if out.status.success() || core::service_error_code(&text) == Some(1056) {
+            return Ok(());
+        }
+        Err(start_error_message(&text))
+    }
+    #[cfg(not(windows))]
+    {
+        Err(crate::i18n::t("error.windows_only"))
+    }
+}
+
+/// 停止已安装的 Windows 服务。1062（服务未启动）按成功处理。
+pub fn service_stop() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if service_status().is_not_installed() {
+            return Err(crate::i18n::t("error.service_not_installed_restart"));
+        }
+        let mut stop = Command::new("sc");
+        stop.args(["stop", "cloudflared"]);
+        hide_window(&mut stop);
+        let out = stop.output().map_err(|e| e.to_string())?;
+        let mut text = core::decode_console(&out.stdout);
+        text.push_str(&core::decode_console(&out.stderr));
+        if out.status.success() || core::service_error_code(&text) == Some(1062) {
+            return Ok(());
+        }
+        match core::service_error_code(&text) {
+            Some(5) => Err(crate::i18n::t("error.service_start_denied")),
+            Some(1060) => Err(crate::i18n::t("error.service_not_installed_restart")),
+            other => {
+                let detail = crate::config::redact(&core::tail_lines(&text, 8));
+                match (other, detail.is_empty()) {
+                    (_, true) => Err(crate::i18n::t("error.service_stop_generic_no_output")),
+                    (Some(c), false) => Err(crate::i18n::tf(
+                        "error.service_stop_generic",
+                        &[("code", &c.to_string()), ("output", &detail)],
+                    )),
+                    (None, false) => Err(crate::i18n::tf(
+                        "error.service_stop_generic_plain",
+                        &[("output", &detail)],
+                    )),
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err(crate::i18n::t("error.windows_only"))
+    }
+}
+
+/// 读取事件查看器 Application 日志里来源为 cloudflared 的最近 `limit` 条。
+pub fn query_service_events(limit: u32) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let count = format!("/c:{}", limit.max(1));
+        let mut cmd = Command::new("wevtutil");
+        cmd.args([
+            count.as_str(),
+            "qe",
+            "Application",
+            "/q:*[System[Provider[@Name='cloudflared']]]",
+            "/rd:true",
+            "/f:text",
+        ]);
+        hide_window(&mut cmd);
+        let out = cmd.output().map_err(|e| {
+            crate::i18n::tf("error.service_events", &[("error", &e.to_string())])
+        })?;
+        if !out.status.success() {
+            let err = core::decode_console(&out.stderr);
+            return Err(crate::i18n::tf(
+                "error.service_events",
+                &[("error", &crate::config::redact(err.trim()))],
+            ));
+        }
+        let text = core::decode_console(&out.stdout);
+        Ok(crate::config::redact(text.trim()))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = limit;
+        Err(crate::i18n::t("error.windows_only"))
+    }
+}
+
+/// `cloudflared tunnel info <名字/UUID>`：看当前活跃连接。
+pub fn tunnel_info(exe: &str, name: &str) -> Result<String, String> {
+    let weight = name.trim();
+    if weight.is_empty() {
+        return Err(crate::i18n::t("local.pick_tunnel_first"));
+    }
+    run_capture(exe, &["tunnel".into(), "info".into(), weight.into()], &[])
+}
+
+/// `cloudflared tunnel ingress rule <URL>`：看这个 URL 命中第几条规则。
+pub fn ingress_rule_test(exe: &str, config: &Path, url: &str) -> Result<String, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(crate::i18n::t("local.rule_test_empty"));
+    }
+    run_capture(
+        exe,
+        &[
+            "tunnel".into(),
+            "ingress".into(),
+            "rule".into(),
+            url.into(),
+            "--config".into(),
+            config.to_string_lossy().into_owned(),
+        ],
+        &[],
+    )
+}
+
+/// `cloudflared tunnel cleanup <名字/UUID>`：断开该隧道现有的连接器。
+pub fn tunnel_cleanup(exe: &str, name: &str) -> Result<String, String> {
+    let weight = name.trim();
+    if weight.is_empty() {
+        return Err(crate::i18n::t("local.pick_tunnel_first"));
+    }
+    run_capture(
+        exe,
+        &["tunnel".into(), "cleanup".into(), weight.into()],
+        &[],
+    )
 }
 
 /// 按 Windows 错误码把 `sc start` 的失败翻译成可操作的中文提示。

@@ -3,7 +3,7 @@
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(windows)]
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     let mut v: Vec<u16> = std::ffi::OsStr::new(s).encode_wide().collect();
     v.push(0);
@@ -147,6 +147,23 @@ pub fn open_url(url: &str) {
 #[cfg(not(windows))]
 pub fn open_url(_url: &str) {}
 
+/// 打开 Windows 事件查看器（优先 System32 下的绝对路径）。
+#[cfg(windows)]
+pub fn open_event_viewer() {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let exe = std::path::Path::new(&root)
+        .join("System32")
+        .join("eventvwr.exe");
+    if exe.is_file() {
+        open_url(&exe.to_string_lossy());
+    } else {
+        open_url("eventvwr.exe");
+    }
+}
+
+#[cfg(not(windows))]
+pub fn open_event_viewer() {}
+
 // ---------- 开机自启 ----------
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -241,6 +258,9 @@ pub const ARG_SERVICE_INSTALL: &str = "--service-install";
 pub const ARG_SERVICE_UNINSTALL: &str = "--service-uninstall";
 pub const ARG_SERVICE_INSTALL_LOCAL: &str = "--service-install-local";
 pub const ARG_SERVICE_SYNC_LOCAL: &str = "--service-sync-local";
+pub const ARG_SERVICE_START: &str = "--service-start";
+pub const ARG_SERVICE_STOP: &str = "--service-stop";
+pub const ARG_SERVICE_RESTART: &str = "--service-restart";
 
 /// Windows 服务的运行账户是 LocalSystem，它的 profile 目录固定在这里；
 /// 官方文档要求把 cert.pem 与 `<Tunnel-ID>.json` 放进该目录。
@@ -317,14 +337,28 @@ pub fn service_helper_if_requested() -> Option<i32> {
     let uninstall = args.iter().any(|a| a == ARG_SERVICE_UNINSTALL);
     let install_local = args.iter().any(|a| a == ARG_SERVICE_INSTALL_LOCAL);
     let sync_local = args.iter().any(|a| a == ARG_SERVICE_SYNC_LOCAL);
-    if !install && !uninstall && !install_local && !sync_local {
+    let start_svc = args.iter().any(|a| a == ARG_SERVICE_START);
+    let stop_svc = args.iter().any(|a| a == ARG_SERVICE_STOP);
+    let restart_svc = args.iter().any(|a| a == ARG_SERVICE_RESTART);
+    if !install && !uninstall && !install_local && !sync_local && !start_svc && !stop_svc && !restart_svc
+    {
         return None;
     }
     let cf = std::env::var("CFP_CLOUDFLARED").unwrap_or_default();
     let token = std::env::var("CFP_TUNNEL_TOKEN").unwrap_or_default();
     let result_file = std::env::var("CFP_RESULT_FILE").unwrap_or_default();
 
-    let result = if install_local || sync_local {
+    let result = if start_svc || stop_svc || restart_svc {
+        let (op, done) = if start_svc {
+            (crate::cloudflared::service_start(), "service.started")
+        } else if stop_svc {
+            (crate::cloudflared::service_stop(), "service.stopped")
+        } else {
+            (crate::cloudflared::service_restart(), "service.restarted")
+        };
+        op.map(|_| crate::i18n::t(done))
+        .map_err(|e| crate::config::redact(&e))
+    } else if install_local || sync_local {
         install_local_service(&cf, sync_local)
     } else if cf.trim().is_empty() {
         Err(crate::i18n::t("error.cloudflared_path_missing"))
@@ -333,7 +367,10 @@ pub fn service_helper_if_requested() -> Option<i32> {
             Err(crate::i18n::t("error.token_missing"))
         } else {
             crate::cloudflared::run_capture(&cf, &["service".into(), "install".into(), token], &[])
-                .map(|_| crate::i18n::t("service.install_success"))
+                .map(|_| {
+                    write_marker_from_env();
+                    crate::i18n::t("service.install_success")
+                })
         }
     } else {
         crate::cloudflared::run_capture(&cf, &["service".into(), "uninstall".into()], &[])
@@ -419,6 +456,27 @@ fn set_service_image_path(
         ));
     }
     Ok(())
+}
+
+/// Token 安装成功后把归属写进注册表；写失败只影响归属显示，不影响服务。
+#[cfg(windows)]
+fn write_marker_from_env() {
+    let id = std::env::var("CFP_MARK_ID").unwrap_or_default();
+    if id.is_empty() {
+        return;
+    }
+    let marker = crate::service_owner::Marker {
+        profile_id: id,
+        profile_name: std::env::var("CFP_MARK_NAME").unwrap_or_default(),
+        mode: std::env::var("CFP_MARK_MODE").unwrap_or_default(),
+        tunnel_id: std::env::var("CFP_MARK_TUNNEL").unwrap_or_default(),
+        config_path: std::env::var("CFP_MARK_CONFIG").unwrap_or_default(),
+        installed_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    };
+    let _ = crate::service_owner::write_marker(&marker);
 }
 
 /// 本地托管隧道的服务安装：按官方文档把凭据复制到 systemprofile、生成 config.yml、
@@ -512,6 +570,17 @@ fn install_local_service(cf: &str, sync_only: bool) -> Result<String, String> {
         )?;
     }
     set_service_image_path(&exe, &config)?;
+    let _ = crate::service_owner::write_marker(&crate::service_owner::Marker {
+        profile_id: profile.id.clone(),
+        profile_name: profile.name.clone(),
+        mode: "local".into(),
+        tunnel_id: tunnel_id.trim().to_string(),
+        config_path: config.to_string_lossy().into_owned(),
+        installed_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    });
     crate::cloudflared::service_restart()?;
 
     Ok(if sync_only {
@@ -583,23 +652,94 @@ fn wait_result(result_file: &std::path::Path) -> Result<String, String> {
 }
 
 #[cfg(windows)]
-pub fn elevate_service(install: bool, cloudflared: &str, token: &str) -> Result<String, String> {
+pub fn elevate_service(
+    install: bool,
+    cloudflared: &str,
+    token: &str,
+    profile: &crate::config::Profile,
+    config_path: Option<&std::path::Path>,
+) -> Result<String, String> {
     let exe = absolute_exe(cloudflared)?;
     std::env::set_var("CFP_CLOUDFLARED", exe.to_string_lossy().to_string());
     std::env::set_var("CFP_TUNNEL_TOKEN", token);
+    std::env::set_var("CFP_MARK_ID", &profile.id);
+    std::env::set_var("CFP_MARK_NAME", &profile.name);
+    std::env::set_var("CFP_MARK_MODE", &profile.mode);
+    std::env::set_var(
+        "CFP_MARK_TUNNEL",
+        crate::core::token_tunnel_id(token).unwrap_or_default(),
+    );
+    std::env::set_var(
+        "CFP_MARK_CONFIG",
+        config_path
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
     let launched = run_elevated(if install {
         ARG_SERVICE_INSTALL
     } else {
         ARG_SERVICE_UNINSTALL
     });
-    std::env::remove_var("CFP_TUNNEL_TOKEN");
-    std::env::remove_var("CFP_CLOUDFLARED");
+    for key in [
+        "CFP_TUNNEL_TOKEN",
+        "CFP_CLOUDFLARED",
+        "CFP_MARK_ID",
+        "CFP_MARK_NAME",
+        "CFP_MARK_MODE",
+        "CFP_MARK_TUNNEL",
+        "CFP_MARK_CONFIG",
+    ] {
+        std::env::remove_var(key);
+    }
     let result_file = launched?;
     wait_result(&result_file)
 }
 
 #[cfg(not(windows))]
-pub fn elevate_service(_install: bool, _cloudflared: &str, _token: &str) -> Result<String, String> {
+pub fn elevate_service(
+    _install: bool,
+    _cloudflared: &str,
+    _token: &str,
+    _profile: &crate::config::Profile,
+    _config_path: Option<&std::path::Path>,
+) -> Result<String, String> {
+    Err(crate::i18n::t("error.windows_only"))
+}
+
+/// 以管理员身份启动/停止/重启已有服务；非管理员时弹 UAC。
+#[cfg(windows)]
+pub fn elevate_service_control(action: &str) -> Result<String, String> {
+    let arg = match action {
+        "start" => ARG_SERVICE_START,
+        "stop" => ARG_SERVICE_STOP,
+        _ => ARG_SERVICE_RESTART,
+    };
+    let result_file = run_elevated(arg)?;
+    wait_result(&result_file)
+}
+
+#[cfg(not(windows))]
+pub fn elevate_service_control(_action: &str) -> Result<String, String> {
+    Err(crate::i18n::t("error.windows_only"))
+}
+
+/// 统一入口：管理员直接执行，否则走 UAC 助手。
+#[cfg(windows)]
+pub fn control_service(action: &str) -> Result<String, String> {
+    if is_admin() {
+        let (r, done) = match action {
+            "start" => (crate::cloudflared::service_start(), "service.started"),
+            "stop" => (crate::cloudflared::service_stop(), "service.stopped"),
+            _ => (crate::cloudflared::service_restart(), "service.restarted"),
+        };
+        r.map(|_| crate::i18n::t(done))
+    } else {
+        elevate_service_control(action)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn control_service(_action: &str) -> Result<String, String> {
     Err(crate::i18n::t("error.windows_only"))
 }
 

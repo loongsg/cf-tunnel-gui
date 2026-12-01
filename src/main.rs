@@ -6,6 +6,7 @@ mod config;
 mod core;
 mod fonts;
 mod i18n;
+mod service_owner;
 mod theme;
 
 mod tray;

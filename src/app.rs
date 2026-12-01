@@ -4,6 +4,7 @@ use crate::cloudflared::{self, Cloudflared};
 use crate::config::{self, Config, IngressRow, Profile};
 use crate::core::{self, LogLine, Metrics, ReadyInfo, TunnelInfo};
 use crate::i18n;
+use crate::service_owner;
 use crate::theme;
 use eframe::egui;
 use std::collections::HashMap;
@@ -63,6 +64,36 @@ impl RunState {
     }
 }
 
+/// 侧栏与顶栏共用的“这条配置现在由谁在跑”。
+#[derive(PartialEq, Eq, Clone, Copy, Default)]
+enum Carrier {
+    #[default]
+    Idle,
+    Panel(RunState),
+    /// 装在 Windows 服务里，且这个服务属于这条配置。
+    Service,
+}
+
+impl Carrier {
+    fn label_key(self) -> &'static str {
+        match self {
+            Carrier::Idle => "run.idle",
+            Carrier::Panel(s) => s.label_key(),
+            Carrier::Service => "run.service_running",
+        }
+    }
+    fn color(self, dark: bool) -> egui::Color32 {
+        match self {
+            Carrier::Idle => RunState::Idle.color(dark),
+            Carrier::Panel(s) => s.color(dark),
+            Carrier::Service => theme::success(dark),
+        }
+    }
+    fn active(self) -> bool {
+        !matches!(self, Carrier::Idle)
+    }
+}
+
 enum Event {
     Log(LogLine),
     Url(String),
@@ -81,6 +112,10 @@ enum OpEvent {
     Download(u64, Option<u64>),
     DownloadDone(Result<String, String>),
     Service(Result<String, String>),
+    /// 故障排查的事件/命令输出。
+    Diag(Result<String, String>),
+    /// 本地页命令输出（info / 规则测试 / cleanup）。
+    Cmd(Result<String, String>),
 }
 
 enum Act {
@@ -104,6 +139,22 @@ enum Act {
     ServiceSyncLocal,
     ServiceUninstall,
     ServiceRestart,
+    ServiceStart,
+    ServiceStop,
+    /// 打开 Windows 事件查看器。
+    OpenEventViewer,
+    /// 用 wevtutil 读取最近 20 条 cloudflared 事件。
+    QueryServiceEvents,
+    /// 打开服务自己的 cloudflared.log。
+    OpenServiceLog,
+    /// 打开面板日志目录。
+    OpenLogDir,
+    /// 用 ingress rule 测试一个 URL 命中哪条规则。
+    IngressRuleTest(String),
+    /// cloudflared tunnel info <名字>。
+    TunnelInfo(String),
+    /// cloudflared tunnel cleanup <名字>。
+    TunnelCleanup(String),
     /// 读取 sc qc cloudflared 原文用于排查服务启动失败。
     ServiceDiag,
     RefreshService,
@@ -126,6 +177,8 @@ struct LogEntry {
     pid: String,
     source: String,
     log: LogLine,
+    /// 启动时从上次日志文件回填的行。
+    history: bool,
 }
 
 #[cfg(windows)]
@@ -218,6 +271,11 @@ enum ConfirmAction {
     ClearLogs,
     UninstallService,
     InstallLocalService,
+    /// 用当前配置覆盖已属于其他配置的服务。
+    TakeoverService,
+    /// 服务正在跑同一条隧道，仍然再起一个面板进程。
+    StartAnyway(String),
+    CleanupTunnel(String),
     Exit,
 }
 
@@ -301,6 +359,21 @@ pub struct PanelApp {
     hidden: bool,
 
     service_state: cloudflared::ServiceStatus,
+    /// 这个服务属于哪条配置（侧栏/顶栏/服务卡片共用）。
+    owner: service_owner::Ownership,
+    owner_checked: Option<Instant>,
+    /// 故障排查区里的事件/命令输出。
+    event_view: Option<String>,
+    /// 本地页命令输出（tunnel info / ingress rule）。
+    cmd_view: Option<String>,
+    /// ingress rule 测试输入框。
+    rule_url: String,
+    /// 日志只显示本次运行（隐藏回填的历史行）。
+    logs_active_only: bool,
+    /// 本次运行的日志文件路径。
+    log_file_path: Option<std::path::PathBuf>,
+    /// 历史回填来自哪个文件（只用于提示）。
+    log_history_path: Option<String>,
     login_url: Option<String>,
     tunnels: Vec<TunnelInfo>,
     new_tunnel_name: String,
@@ -325,7 +398,7 @@ impl PanelApp {
         theme::apply(&cc.egui_ctx, dark);
         crate::tray::set_ctx(&cc.egui_ctx);
         config::ensure_dirs();
-        let log_file = open_log_file();
+        let (log_file, log_file_path) = open_log_file();
         let autostart = crate::winutil::autostart_enabled();
         let token_input = cfg
             .selected()
@@ -333,9 +406,14 @@ impl PanelApp {
             .unwrap_or_default();
         let token_loaded_for = cfg.selected_id();
         let service_state = cloudflared::service_status();
+        let owner = service_owner::resolve(
+            &cfg.profiles,
+            &cfg.selected_id(),
+            &service_owner::snapshot(service_state.is_installed()),
+        );
         let (op_tx, op_rx) = channel();
 
-        Self {
+        let mut app = Self {
             cfg,
             cf,
             cf_notice,
@@ -366,6 +444,14 @@ impl PanelApp {
             restore_guard_until: None,
             hidden: false,
             service_state,
+            owner,
+            owner_checked: Some(Instant::now()),
+            event_view: None,
+            cmd_view: None,
+            rule_url: String::new(),
+            logs_active_only: false,
+            log_file_path: log_file_path.clone(),
+            log_history_path: None,
             login_url: None,
             tunnels: Vec::new(),
             new_tunnel_name: String::new(),
@@ -375,11 +461,231 @@ impl PanelApp {
             token_loaded_for,
             confirm: None,
             window_dirty: None,
-        }
+        };
+        app.load_log_history();
+        app.refresh_service();
+        app
     }
 
     fn inst(&self, id: &str) -> Option<&Instance> {
         self.instances.get(id)
+    }
+
+    /// 当前这条配置由谁在跑：服务优先，其次面板子进程。
+    fn carrier(&self, id: &str) -> Carrier {
+        if self.owner.is_this(id) && self.service_state.is_running() {
+            return Carrier::Service;
+        }
+        match self.instances.get(id) {
+            Some(i) if i.state.running() => Carrier::Panel(i.state),
+            _ => Carrier::Idle,
+        }
+    }
+
+    /// 刷新服务状态与归属，并记录检查时间。
+    fn refresh_service(&mut self) {
+        if cfg!(feature = "ui-preview") {
+            if self.apply_preview_service() {
+                self.owner_checked = Some(Instant::now());
+                return;
+            }
+        }
+        self.service_state = cloudflared::service_status();
+        self.owner = service_owner::resolve(
+            &self.cfg.profiles,
+            &self.cfg.selected_id(),
+            &service_owner::snapshot(self.service_state.is_installed()),
+        );
+        self.owner_checked = Some(Instant::now());
+    }
+
+    /// 仅供 ui-preview 截图：用环境变量伪造服务状态与归属。
+    fn apply_preview_service(&mut self) -> bool {
+        let sim = std::env::var("CFP_SIM_SERVICE").unwrap_or_default();
+        if sim.is_empty() {
+            return false;
+        }
+        let id = self.cfg.selected_id();
+        let Some(p) = self.cfg.selected().cloned() else {
+            return false;
+        };
+        let this = service_owner::Ownership {
+            kind: service_owner::OwnerKind::This,
+            profile_id: Some(id.clone()),
+            name: p.name.clone(),
+            mode: p.mode.clone(),
+            tunnel_id: p.local.tunnel_id.clone(),
+            stale: false,
+        };
+        match sim.as_str() {
+            "running" | "this" => {
+                self.service_state = cloudflared::ServiceStatus::Running;
+                self.owner = this;
+            }
+            "stopped" => {
+                self.service_state = cloudflared::ServiceStatus::Stopped;
+                self.owner = this;
+            }
+            "other" => {
+                self.service_state = cloudflared::ServiceStatus::Running;
+                self.owner = service_owner::Ownership {
+                    kind: service_owner::OwnerKind::Other,
+                    profile_id: Some("office".into()),
+                    name: "Office · Service".into(),
+                    mode: "local".into(),
+                    tunnel_id: p.local.tunnel_id.clone(),
+                    stale: false,
+                };
+            }
+            _ => {
+                self.service_state = cloudflared::ServiceStatus::Unknown;
+                self.owner = service_owner::Ownership::none();
+            }
+        }
+        true
+    }
+
+    fn owner_label(&self) -> String {
+        match self.owner.kind {
+            service_owner::OwnerKind::None => i18n::t("service.owner_none"),
+            service_owner::OwnerKind::This => i18n::tf(
+                "service.owner",
+                &[
+                    ("name", &self.owner.name),
+                    ("mode", &mode_label(&self.owner.mode)),
+                ],
+            ),
+            service_owner::OwnerKind::Other => {
+                if self.owner.stale {
+                    i18n::tf("service.owner_stale", &[("name", &self.owner.name)])
+                } else {
+                    i18n::tf(
+                        "service.owner_other",
+                        &[
+                            ("name", &self.owner.name),
+                            ("mode", &mode_label(&self.owner.mode)),
+                        ],
+                    )
+                }
+            }
+            service_owner::OwnerKind::Unknown => i18n::t("service.owner_unknown"),
+        }
+    }
+
+    /// 服务正在跑同一条隧道时，再在面板里启动会变成两个连接器。
+    fn duplicate_service_tunnel(&self, p: &Profile) -> bool {
+        if !self.owner.is_other() || !self.service_state.is_running() {
+            return false;
+        }
+        let id = self.owner.tunnel_id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        match p.mode.as_str() {
+            "local" => {
+                !p.local.tunnel_id.trim().is_empty()
+                    && p.local.tunnel_id.trim().eq_ignore_ascii_case(id)
+            }
+            "token" => config::open(&p.token_enc)
+                .and_then(|t| core::token_tunnel_id(&t))
+                .map(|x| x.eq_ignore_ascii_case(id))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    fn try_start(&mut self, id: &str) {
+        let Some(p) = self.cfg.profile(id).cloned() else {
+            return;
+        };
+        if self.owner.is_this(id) && self.service_state.is_running() {
+            self.notify(i18n::t("service.already_via_service"));
+            return;
+        }
+        if self.duplicate_service_tunnel(&p) {
+            self.confirm = Some(ConfirmDialog {
+                title_key: "confirm.start_anyway.title",
+                title_args: Vec::new(),
+                message_key: "confirm.start_anyway.message",
+                message_args: vec![("name".into(), self.owner.name.clone())],
+                message_n: None,
+                confirm_key: "confirm.start_anyway.confirm",
+                action: ConfirmAction::StartAnyway(id.to_string()),
+            });
+            return;
+        }
+        self.start(id);
+    }
+
+    /// 从上一个日志文件回填最近 300 行，并标记为 history。
+    fn load_log_history(&mut self) {
+        let dir = config::log_dir();
+        let cur = self.log_file_path.clone();
+        let mut newest: Option<(std::path::PathBuf, std::time::SystemTime)> = None;
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("log") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            if !name.starts_with("panel-") {
+                continue;
+            }
+            if cur.as_ref().map(|c| c == &path).unwrap_or(false) {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if newest.as_ref().map(|(_, t)| modified > *t).unwrap_or(true) {
+                newest = Some((path, modified));
+            }
+        }
+        let Some((path, _)) = newest else {
+            return;
+        };
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        self.log_history_path = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        let table: Vec<(String, String)> = self
+            .cfg
+            .profiles
+            .iter()
+            .map(|p| (p.name.clone(), p.id.clone()))
+            .collect();
+        let mut rows: Vec<LogEntry> = Vec::new();
+        for line in core::tail_lines(&text, 300).lines() {
+            if let Some((time, source, level, message)) = parse_history_line(line) {
+                let pid = table
+                    .iter()
+                    .find(|(n, _)| n == &source)
+                    .map(|(_, id)| id.clone())
+                    .unwrap_or_else(|| source.clone());
+                rows.push(LogEntry {
+                    pid,
+                    source,
+                    log: LogLine {
+                        time,
+                        level,
+                        message,
+                    },
+                    history: true,
+                });
+            }
+        }
+        for e in rows.into_iter().rev() {
+            self.log_entries.push_front(e);
+        }
     }
 
     fn running(&self, id: &str) -> bool {
@@ -829,6 +1135,7 @@ impl PanelApp {
                 message: line,
                 ..log
             },
+            history: false,
         });
     }
 
@@ -960,15 +1267,36 @@ impl PanelApp {
                 OpEvent::Service(Ok(msg)) => {
                     self.op_busy = self.op_busy.saturating_sub(1);
                     self.notify(msg);
-                    self.service_state = cloudflared::service_status();
+                    self.refresh_service();
                 }
                 OpEvent::Service(Err(e)) => {
                     self.op_busy = self.op_busy.saturating_sub(1);
                     self.set_error(e);
                     // 失败的安装/重启同样会改变服务状态（例如装出来了但没起来），
                     // 不能只在成功分支刷新，否则卡片会一直停在旧状态。
-                    self.service_state = cloudflared::service_status();
+                    self.refresh_service();
                     ctx.request_repaint();
+                }
+                OpEvent::Diag(Ok(text)) => {
+                    self.op_busy = self.op_busy.saturating_sub(1);
+                    let shown = if text.trim().is_empty() {
+                        i18n::t("service.no_events")
+                    } else {
+                        text
+                    };
+                    self.event_view = Some(shown);
+                }
+                OpEvent::Diag(Err(e)) => {
+                    self.op_busy = self.op_busy.saturating_sub(1);
+                    self.event_view = Some(e);
+                }
+                OpEvent::Cmd(Ok(text)) => {
+                    self.op_busy = self.op_busy.saturating_sub(1);
+                    self.cmd_view = Some(text);
+                }
+                OpEvent::Cmd(Err(e)) => {
+                    self.op_busy = self.op_busy.saturating_sub(1);
+                    self.cmd_view = Some(e);
                 }
             }
         }
@@ -1286,34 +1614,24 @@ impl PanelApp {
 
     fn op_service(&mut self, install: bool) {
         let Some(exe) = self.cf_path() else { return };
-        let pname = self
-            .cfg
-            .selected()
-            .map(|p| p.name.clone())
-            .unwrap_or_default();
-        let token = self
-            .cfg
-            .selected()
-            .and_then(|p| config::open(&p.token_enc))
-            .unwrap_or_default();
+        let Some(profile) = self.cfg.selected().cloned() else {
+            return;
+        };
+        let pname = profile.name.clone();
+        let token = config::open(&profile.token_enc).unwrap_or_default();
         if install && token.is_empty() {
             self.set_error(i18n::tf("error.service_no_token", &[("name", &pname)]));
             return;
         }
         let tx = self.op_tx.clone();
         self.spawn_op(move || {
-            let r = crate::winutil::elevate_service(install, &exe, &token);
+            let r = crate::winutil::elevate_service(install, &exe, &token, &profile, None);
             let _ = tx.send(OpEvent::Service(r));
         });
     }
 
     fn op_service_restart(&mut self) {
-        let tx = self.op_tx.clone();
-        self.spawn_op(move || {
-            let r = cloudflared::service_restart()
-                .map(|_| i18n::t("toast.service_restarted"));
-            let _ = tx.send(OpEvent::Service(r));
-        });
+        self.op_service_control("restart");
     }
 
     /// 本地托管隧道安装/同步 Windows 服务：仅传递路径与配置，不涉及令牌。
@@ -1354,7 +1672,7 @@ impl PanelApp {
 
     fn handle(&mut self, act: Act, ctx: &egui::Context) {
         match act {
-            Act::Start(id) => self.start(&id),
+            Act::Start(id) => self.try_start(&id),
             Act::Stop(id) => self.stop(&id),
             Act::StopAll => self.stop_all(),
             Act::NewProfile => {
@@ -1415,18 +1733,67 @@ impl PanelApp {
                 }
             }
             Act::Download => self.op_download(),
-            Act::ServiceInstall => self.op_service(true),
+            Act::ServiceInstall => self.ask_service_install(),
             Act::ServiceInstallLocal => self.op_service_local(false),
             Act::ServiceSyncLocal => self.op_service_local(true),
             Act::ServiceUninstall => self.op_service(false),
-            Act::ServiceRestart => self.op_service_restart(),
+            Act::ServiceRestart => self.op_service_control("restart"),
+            Act::ServiceStart => self.op_service_control("start"),
+            Act::ServiceStop => self.op_service_control("stop"),
             Act::ServiceDiag => {
-                let text = cloudflared::service_config_text();
-                self.set_error(text);
+                self.event_view = Some(cloudflared::service_config_text());
             }
             Act::RefreshService => {
-                self.service_state = cloudflared::service_status();
+                self.refresh_service();
                 self.notify(i18n::t("toast.service_refreshed"));
+            }
+            Act::OpenEventViewer => crate::winutil::open_event_viewer(),
+            Act::QueryServiceEvents => {
+                let tx = self.op_tx.clone();
+                self.spawn_op(move || {
+                    let r = cloudflared::query_service_events(20);
+                    let _ = tx.send(OpEvent::Diag(r));
+                });
+            }
+            Act::OpenServiceLog => {
+                let path = crate::winutil::local_service_dir().join("cloudflared.log");
+                if path.is_file() {
+                    crate::winutil::open_url(&path.to_string_lossy());
+                } else {
+                    self.set_error(i18n::tf(
+                        "error.service_log_missing",
+                        &[("path", &path.to_string_lossy())],
+                    ));
+                }
+            }
+            Act::OpenLogDir => config::open_folder(&config::log_dir()),
+            Act::IngressRuleTest(url) => {
+                let Some(exe) = self.cf_path() else { return };
+                let Some(p) = self.cfg.selected().cloned() else {
+                    return;
+                };
+                let config_path = cloudflared::profile_dir(&p.id).join("config.yml");
+                let tx = self.op_tx.clone();
+                self.spawn_op(move || {
+                    let r = cloudflared::ingress_rule_test(&exe, &config_path, &url);
+                    let _ = tx.send(OpEvent::Cmd(r));
+                });
+            }
+            Act::TunnelInfo(name) => {
+                let Some(exe) = self.cf_path() else { return };
+                let tx = self.op_tx.clone();
+                self.spawn_op(move || {
+                    let r = cloudflared::tunnel_info(&exe, &name);
+                    let _ = tx.send(OpEvent::Cmd(r));
+                });
+            }
+            Act::TunnelCleanup(name) => {
+                let Some(exe) = self.cf_path() else { return };
+                let tx = self.op_tx.clone();
+                self.spawn_op(move || {
+                    let r = cloudflared::tunnel_cleanup(&exe, &name);
+                    let _ = tx.send(OpEvent::Cmd(r));
+                });
             }
             Act::BrowseExe => {
                 if let Some(p) = rfd::FileDialog::new()
@@ -1594,19 +1961,85 @@ impl PanelApp {
     }
 
     fn ask_uninstall_service(&mut self) {
+        let owner = self.owner_label();
         self.confirm = Some(ConfirmDialog {
             title_key: "confirm.uninstall_service.title",
             title_args: Vec::new(),
             message_key: "confirm.uninstall_service.message",
-            message_args: Vec::new(),
+            message_args: vec![("owner".into(), owner)],
             message_n: None,
             confirm_key: "confirm.uninstall_service.confirm",
             action: ConfirmAction::UninstallService,
         });
     }
 
+    /// Token 模式安装服务：服务已被别的配置占用时先确认覆盖。
+    fn ask_service_install(&mut self) {
+        let Some(p) = self.cfg.selected().cloned() else {
+            return;
+        };
+        if self.carrier(&p.id).active() {
+            self.set_error(i18n::t("error.service_install_running"));
+            return;
+        }
+        if self.service_state.is_installed() && !self.owner.is_this(&p.id) {
+            let old = self.owner_label();
+            self.confirm = Some(ConfirmDialog {
+                title_key: "confirm.takeover.title",
+                title_args: Vec::new(),
+                message_key: "confirm.takeover.message",
+                message_args: vec![
+                    ("old".into(), old),
+                    ("new".into(), p.name.clone()),
+                    ("mode".into(), mode_label(&p.mode)),
+                ],
+                message_n: None,
+                confirm_key: "confirm.takeover.confirm",
+                action: ConfirmAction::TakeoverService,
+            });
+            return;
+        }
+        self.op_service(true);
+    }
+
+    /// 启动/停止/重启服务：管理员直接执行，否则 UAC。
+    fn op_service_control(&mut self, action: &str) {
+        let a = action.to_string();
+        let tx = self.op_tx.clone();
+        self.spawn_op(move || {
+            let r = crate::winutil::control_service(&a);
+            let _ = tx.send(OpEvent::Service(r));
+        });
+    }
+
+
     /// 安装本地托管隧道的服务前，先说清“会往系统目录写东西 + 要管理员权限”。
     fn ask_install_local_service(&mut self) {
+        let Some(p) = self.cfg.selected().cloned() else {
+            return;
+        };
+        if self.carrier(&p.id).active() {
+            self.set_error(i18n::t("error.service_install_running"));
+            return;
+        }
+        let takeover = self.service_state.is_installed() && !self.owner.is_this(&p.id);
+        if takeover {
+            let old = self.owner_label();
+            self.confirm = Some(ConfirmDialog {
+                title_key: "confirm.takeover.title",
+                title_args: Vec::new(),
+                message_key: "confirm.takeover.message",
+                message_args: vec![
+                    ("old".into(), old),
+                    ("new".into(), p.name.clone()),
+                    ("mode".into(), mode_label(&p.mode)),
+                ],
+                message_n: None,
+                confirm_key: "confirm.takeover.confirm",
+                action: ConfirmAction::InstallLocalService,
+            });
+            return;
+        }
         let path = crate::winutil::local_service_dir().to_string_lossy().to_string();
         self.confirm = Some(ConfirmDialog {
             title_key: "confirm.install_local_service.title",
@@ -1641,6 +2074,9 @@ impl PanelApp {
             ConfirmAction::ClearLogs => self.handle(Act::ClearLogs, ctx),
             ConfirmAction::UninstallService => self.op_service(false),
             ConfirmAction::InstallLocalService => self.op_service_local(false),
+            ConfirmAction::TakeoverService => self.op_service(true),
+            ConfirmAction::StartAnyway(id) => self.start(&id),
+            ConfirmAction::CleanupTunnel(name) => self.handle(Act::TunnelCleanup(name), ctx),
             ConfirmAction::Exit => self.quit(ctx),
         }
     }
@@ -1909,17 +2345,16 @@ impl PanelApp {
 
                 ui.label(egui::RichText::new(i18n::t("sidebar.profiles")).strong());
                 ui.add_space(4.0);
-                let items: Vec<(String, String, String, RunState, Option<String>)> = self
+                let items: Vec<(String, String, String, Carrier, Option<String>)> = self
                     .cfg
                     .profiles
                     .iter()
                     .map(|prof| {
-                        let inst = self.instances.get(&prof.id);
                         (
                             prof.id.clone(),
                             prof.name.clone(),
                             i18n::t(prof.mode_short_key()),
-                            inst.map(|i| i.state).unwrap_or(RunState::Idle),
+                            self.carrier(&prof.id),
                             self.url_for(&prof.id),
                         )
                     })
@@ -2014,15 +2449,14 @@ impl PanelApp {
                                     );
                                 }
 
-                                let rename_label = i18n::t("sidebar.rename");
-                                let btn_w = if en { 64.0 } else { 46.0 };
+                                let btn_w = 24.0;
                                 let btn_rect = egui::Rect::from_min_size(
                                     egui::pos2(rect.right() - 12.0 - btn_w, rect.top() + 8.0),
-                                    egui::vec2(btn_w, 22.0),
+                                    egui::vec2(btn_w, btn_w),
                                 );
-                                let dot_pos = egui::pos2(btn_rect.left() - 12.0, btn_rect.top() + 11.0);
+                                let dot_pos = egui::pos2(btn_rect.left() - 12.0, btn_rect.center().y);
                                 let text_left = rect.min.x + 12.0;
-                                let name_max = if en { 14 } else { 8 };
+                                let name_max = if en { 16 } else { 10 };
                                 let host_max = if en { 20 } else { 16 };
 
                                 let painter = ui.painter();
@@ -2061,15 +2495,23 @@ impl PanelApp {
                                     self.qr = None;
                                     self.touch();
                                 }
-                                let rename_resp = ui.put(
+                                let rename_resp = ui.interact(
                                     btn_rect,
-                                    egui::Button::new(
-                                        egui::RichText::new(rename_label).size(11.5).color(pal.text),
-                                    )
-                                    .small()
-                                    .fill(pal.input)
-                                    .stroke(egui::Stroke::new(1.0_f32, pal.control_border)),
+                                    egui::Id::new(("rename", &id)),
+                                    egui::Sense::click(),
                                 );
+                                ui.painter().rect(
+                                    btn_rect,
+                                    egui::CornerRadius::same(6),
+                                    if rename_resp.hovered() {
+                                        pal.input
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    },
+                                    egui::Stroke::new(1.0_f32, pal.control_border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                paint_pencil(ui.painter(), btn_rect.shrink(5.0), pal.text);
                                 if rename_resp
                                     .on_hover_text(i18n::t("sidebar.rename_tooltip"))
                                     .clicked()
@@ -2156,14 +2598,14 @@ impl PanelApp {
         ui: &mut egui::Ui,
         pid: &str,
         p: &Profile,
-        state: RunState,
         acts: &mut Vec<Act>,
     ) {
         let pal = theme::palette(self.dark);
+        let carrier = self.carrier(pid);
         ui.horizontal(|ui| {
             ui.heading(&p.name);
             theme::pill(ui, &i18n::t(p.mode_label_key()), theme::ACCENT);
-            ui.colored_label(state.color(self.dark), i18n::t(state.label_key()));
+            ui.colored_label(carrier.color(self.dark), i18n::t(carrier.label_key()));
             if self.running_count() > 1 {
                 ui.small(i18n::tf(
                     "header.total_running",
@@ -2190,26 +2632,57 @@ impl PanelApp {
                     theme::apply(ui.ctx(), self.dark);
                     self.touch();
                 }
-                if state.running() {
-                    if ui
-                        .add(
-                            egui::Button::new(i18n::t("header.stop"))
-                                .fill(theme::danger(self.dark).gamma_multiply(0.15)),
-                        )
-                        .clicked()
-                    {
-                        acts.push(Act::Stop(pid.to_string()));
+                match carrier {
+                    Carrier::Service => {
+                        if ui
+                            .add(
+                                egui::Button::new(i18n::t("header.stop_service"))
+                                    .fill(theme::danger(self.dark).gamma_multiply(0.15)),
+                            )
+                            .on_hover_text(i18n::t("header.service_tooltip"))
+                            .clicked()
+                        {
+                            acts.push(Act::ServiceStop);
+                        }
                     }
-                } else if ui
-                    .add(
-                        egui::Button::new(
-                            egui::RichText::new(i18n::t("header.start")).color(pal.on_accent),
-                        )
-                        .fill(theme::ACCENT),
-                    )
-                    .clicked()
-                {
-                    acts.push(Act::Start(pid.to_string()));
+                    Carrier::Panel(s) if s.running() => {
+                        if ui
+                            .add(
+                                egui::Button::new(i18n::t("header.stop"))
+                                    .fill(theme::danger(self.dark).gamma_multiply(0.15)),
+                            )
+                            .clicked()
+                        {
+                            acts.push(Act::Stop(pid.to_string()));
+                        }
+                    }
+                    _ => {
+                        let (key, tip) = if self.service_state.is_installed()
+                            && self.owner.is_this(pid)
+                        {
+                            ("header.start_service", "header.start_service_tooltip")
+                        } else {
+                            ("header.start", "")
+                        };
+                        let resp = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new(i18n::t(key)).color(pal.on_accent),
+                            )
+                            .fill(theme::ACCENT),
+                        );
+                        let resp = if tip.is_empty() {
+                            resp
+                        } else {
+                            resp.on_hover_text(i18n::t(tip))
+                        };
+                        if resp.clicked() {
+                            acts.push(if key == "header.start_service" {
+                                Act::ServiceStart
+                            } else {
+                                Act::Start(pid.to_string())
+                            });
+                        }
+                    }
                 }
             });
         });
@@ -2432,6 +2905,19 @@ impl PanelApp {
         url: Option<String>,
         acts: &mut Vec<Act>,
     ) {
+        self.ui_intro(
+            ui,
+            "token.intro_title",
+            "token.intro_body",
+            &[
+                (
+                    "token.doc",
+                    "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/configure-tunnels/remote-tunnel-permissions/",
+                ),
+                ("token.dash", "https://one.dash.cloudflare.com/"),
+            ],
+            acts,
+        );
         theme::card(self.dark).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(egui::RichText::new(i18n::t("token.title")).strong());
@@ -2476,79 +2962,7 @@ impl PanelApp {
         self.ui_url_card(ui, url, acts, &i18n::t("token.url_placeholder"));
 
         ui.add_space(10.0);
-        theme::card(self.dark).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(i18n::t("service.title")).strong());
-                // 诊断按钮放在标题旁，避免英文长按钮在窄窗口里把右侧「刷新」挤出边界。
-                if ui
-                    .small_button("?")
-                    .on_hover_text(format!(
-                        "{} — {}",
-                        i18n::t("service.diagnostics"),
-                        i18n::t("service.diagnostics_tip")
-                    ))
-                    .clicked()
-                {
-                    acts.push(Act::ServiceDiag);
-                }
-                // 与诊断按钮一样靠左排：右对齐在宽表格把内容撑出视口时会被裁掉。
-                if ui.small_button(i18n::t("service.refresh")).clicked() {
-                    acts.push(Act::RefreshService);
-                }
-            });
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.small(i18n::t("service.status"));
-                let color = if self.service_state.is_running() {
-                    theme::success(self.dark)
-                } else if self.service_state.is_not_installed() {
-                    theme::muted_color(ui.ctx())
-                } else {
-                    theme::warn(self.dark)
-                };
-                let service_label = self.service_state.label();
-                ui.colored_label(color, &service_label);
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let is_local = p.mode == "local";
-                if ui.button(i18n::t("service.install")).clicked() {
-                    if is_local {
-                        self.ask_install_local_service();
-                    } else {
-                        acts.push(Act::ServiceInstall);
-                    }
-                }
-                if ui.button(i18n::t("service.uninstall")).clicked() {
-                    self.ask_uninstall_service();
-                }
-                if ui.button(i18n::t("service.restart")).clicked() {
-                    acts.push(Act::ServiceRestart);
-                }
-                if is_local && !self.service_state.is_not_installed() {
-                    if ui.button(i18n::t("service.sync_local")).clicked() {
-                        acts.push(Act::ServiceSyncLocal);
-                    }
-                }
-                if !crate::winutil::is_admin() {
-                    ui.small(i18n::t("service.uac"));
-                }
-            });
-            if p.mode == "local" {
-                ui.small(i18n::t("service.local_install_note"));
-                ui.small(i18n::tf(
-                    "service.local_dir_tip",
-                    &[(
-                        "path",
-                        &crate::winutil::local_service_dir().to_string_lossy(),
-                    )],
-                ));
-                ui.small(i18n::t("service.sync_local_tip"));
-            }
-            ui.small(i18n::tf("service.bind_note", &[("name", &p.name)]));
-            ui.small(i18n::t("service.event_viewer"));
-        });
+        self.ui_service_card(ui, p, acts);
 
         ui.add_space(10.0);
         self.ui_stats(ui, &p.id);
@@ -2564,6 +2978,26 @@ impl PanelApp {
     ) {
         let cert = cloudflared::cert_path();
         let logged_in = cert.is_file();
+        self.ui_intro(
+            ui,
+            "local.intro_title",
+            "local.intro_body",
+            &[
+                (
+                    "local.doc",
+                    "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/configure-tunnels/local-management/",
+                ),
+                (
+                    "local.doc_config",
+                    "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/configure-tunnels/local-management/configuration-file/",
+                ),
+                (
+                    "local.doc_service",
+                    "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/configure-tunnels/local-management/as-a-service/windows/",
+                ),
+            ],
+            acts,
+        );
         theme::card(self.dark).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -2873,11 +3307,99 @@ impl PanelApp {
         });
 
         ui.add_space(10.0);
+        ui.add_space(10.0);
+        let tunnel_key = if !p.local.tunnel_id.trim().is_empty() {
+            p.local.tunnel_id.trim().to_string()
+        } else {
+            p.local.tunnel_name.trim().to_string()
+        };
+        theme::card(self.dark).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(egui::RichText::new(i18n::t("local.tools_title")).strong());
+            ui.small(i18n::t("local.tools_hint"));
+            ui.horizontal_wrapped(|ui| {
+                let info = ui.add_enabled(
+                    !tunnel_key.is_empty(),
+                    egui::Button::new(i18n::t("local.tunnel_info")),
+                );
+                if info.clicked() {
+                    acts.push(Act::TunnelInfo(tunnel_key.clone()));
+                }
+                if tunnel_key.is_empty() {
+                    info.on_disabled_hover_text(i18n::t("local.pick_tunnel_first"));
+                }
+                let cleanup = ui.add_enabled(
+                    !tunnel_key.is_empty(),
+                    egui::Button::new(i18n::t("local.tunnel_cleanup")),
+                );
+                if cleanup.clicked() {
+                    self.confirm = Some(ConfirmDialog {
+                        title_key: "confirm.cleanup.title",
+                        title_args: Vec::new(),
+                        message_key: "confirm.cleanup.message",
+                        message_args: vec![("name".into(), tunnel_key.clone())],
+                        message_n: None,
+                        confirm_key: "confirm.cleanup.confirm",
+                        action: ConfirmAction::CleanupTunnel(tunnel_key.clone()),
+                    });
+                }
+                if tunnel_key.is_empty() {
+                    cleanup.on_disabled_hover_text(i18n::t("local.pick_tunnel_first"));
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rule_url)
+                        .desired_width(260.0)
+                        .hint_text(i18n::t("local.rule_test_hint")),
+                );
+                if ui.button(i18n::t("local.rule_test")).clicked() {
+                    acts.push(Act::IngressRuleTest(self.rule_url.clone()));
+                }
+            });
+            if let Some(text) = self.cmd_view.clone() {
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("cmd_view")
+                    .max_height(150.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text.clone()).size(11.5).monospace(),
+                            )
+                            .selectable(true)
+                            .wrap(),
+                        );
+                    });
+                if ui.small_button(i18n::t("service.copy_output")).clicked() {
+                    acts.push(Act::Copy(text));
+                }
+            }
+        });
+
+        self.ui_service_card(ui, p, acts);
+
+        ui.add_space(10.0);
+        self.ui_stats(ui, &p.id);
+    }
+
+
+    /// 服务卡片：Token 与本地面板共用，归属、启停、排查入口都在这里。
+    fn ui_service_card(&mut self, ui: &mut egui::Ui, p: &Profile, acts: &mut Vec<Act>) {
+        let is_local = p.mode == "local";
+        let installed = self.service_state.is_installed();
+        let running = self.service_state.is_running();
+        let owner_other = self.owner.is_other();
+        let owner_this = self.owner.is_this(&p.id);
+        let carrier = self.carrier(&p.id);
+        let owner = self.owner_label();
+        let owner_other_tip = i18n::tf("service.owner_other_tip", &[("name", &self.owner.name)]);
+        let service_log = crate::winutil::local_service_dir().join("cloudflared.log");
         theme::card(self.dark).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(i18n::t("service.title")).strong());
-                // 诊断按钮放在标题旁，避免英文长按钮在窄窗口里把右侧「刷新」挤出边界。
                 if ui
                     .small_button("?")
                     .on_hover_text(format!(
@@ -2887,57 +3409,197 @@ impl PanelApp {
                     ))
                     .clicked()
                 {
-                    acts.push(Act::ServiceDiag);
+                    self.event_view = Some(cloudflared::service_config_text());
                 }
-                // 与诊断按钮一样靠左排：右对齐在宽表格把内容撑出视口时会被裁掉。
                 if ui.small_button(i18n::t("service.refresh")).clicked() {
                     acts.push(Act::RefreshService);
                 }
             });
+            ui.add_space(2.0);
+            ui.small(&owner);
             ui.horizontal(|ui| {
                 ui.small(i18n::t("service.status"));
-                let color = if self.service_state.is_running() {
+                let color = if running {
                     theme::success(self.dark)
-                } else if self.service_state.is_not_installed() {
+                } else if !installed {
                     theme::muted_color(ui.ctx())
                 } else {
                     theme::warn(self.dark)
                 };
                 ui.colored_label(color, self.service_state.label());
+                if carrier == Carrier::Service {
+                    theme::pill(ui, &i18n::t("run.service_running"), theme::success(self.dark));
+                }
             });
-            ui.horizontal(|ui| {
-                if ui.button(i18n::t("service.install")).clicked() {
-                    self.ask_install_local_service();
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let install = ui.add_enabled(
+                    !carrier.active(),
+                    egui::Button::new(i18n::t("service.install")),
+                );
+                if install.clicked() {
+                    if is_local {
+                        self.ask_install_local_service();
+                    } else {
+                        acts.push(Act::ServiceInstall);
+                    }
                 }
-                if ui.button(i18n::t("service.uninstall")).clicked() {
-                    self.ask_uninstall_service();
+                if carrier.active() {
+                    install.on_disabled_hover_text(i18n::t("service.install_running_tip"));
                 }
-                if ui.button(i18n::t("service.restart")).clicked() {
-                    acts.push(Act::ServiceRestart);
+                if installed {
+                    let uninstall = ui.add_enabled(
+                        !owner_other,
+                        egui::Button::new(i18n::t("service.uninstall")),
+                    );
+                    if uninstall.clicked() {
+                        self.ask_uninstall_service();
+                    }
+                    if owner_other {
+                        uninstall.on_disabled_hover_text(&owner_other_tip);
+                    }
                 }
-                if !self.service_state.is_not_installed()
-                    && ui.button(i18n::t("service.sync_local")).clicked()
-                {
-                    acts.push(Act::ServiceSyncLocal);
+                if installed && !running {
+                    let start = ui.add_enabled(
+                        !owner_other,
+                        egui::Button::new(i18n::t("service.start")),
+                    );
+                    if start.clicked() {
+                        acts.push(Act::ServiceStart);
+                    }
+                    if owner_other {
+                        start.on_disabled_hover_text(&owner_other_tip);
+                    }
+                }
+                if running {
+                    let stop = ui.add_enabled(
+                        !owner_other,
+                        egui::Button::new(i18n::t("service.stop")),
+                    );
+                    if stop.clicked() {
+                        acts.push(Act::ServiceStop);
+                    }
+                    if owner_other {
+                        stop.on_disabled_hover_text(&owner_other_tip);
+                    }
+                }
+                if installed {
+                    let restart = ui.add_enabled(
+                        !owner_other,
+                        egui::Button::new(i18n::t("service.restart")),
+                    );
+                    if restart.clicked() {
+                        acts.push(Act::ServiceRestart);
+                    }
+                    if owner_other {
+                        restart.on_disabled_hover_text(&owner_other_tip);
+                    }
+                }
+                if is_local && installed {
+                    let sync = ui.add_enabled(
+                        !owner_other,
+                        egui::Button::new(i18n::t("service.sync_local")),
+                    );
+                    if sync.clicked() {
+                        acts.push(Act::ServiceSyncLocal);
+                    }
+                    if owner_other {
+                        sync.on_disabled_hover_text(&owner_other_tip);
+                    }
                 }
                 if !crate::winutil::is_admin() {
                     ui.small(i18n::t("service.uac"));
                 }
             });
-            ui.small(i18n::t("service.local_install_note"));
-            ui.small(i18n::tf(
-                "service.local_dir_tip",
-                &[(
-                    "path",
-                    &crate::winutil::local_service_dir().to_string_lossy(),
-                )],
-            ));
-            ui.small(i18n::t("service.sync_local_tip"));
-            ui.small(i18n::t("service.event_viewer"));
-        });
+            ui.small(i18n::t("service.shared_note"));
+            if owner_other {
+                ui.colored_label(theme::warn(self.dark), &owner_other_tip);
+            }
+            if is_local {
+                ui.small(i18n::t("service.local_install_note"));
+                ui.small(i18n::tf(
+                    "service.local_dir_tip",
+                    &[(
+                        "path",
+                        &crate::winutil::local_service_dir().to_string_lossy(),
+                    )],
+                ));
+                ui.small(i18n::t("service.sync_local_tip"));
+            }
+            if owner_this && running {
+                ui.small(i18n::t("service.via_service_note"));
+            }
+            ui.small(i18n::tf("service.bind_note", &[("name", &p.name)]));
 
+            ui.add_space(6.0);
+            ui.separator();
+            ui.label(egui::RichText::new(i18n::t("service.diagnostics")).strong());
+            ui.small(i18n::t("service.event_hint"));
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(i18n::t("service.open_event_viewer")).clicked() {
+                    acts.push(Act::OpenEventViewer);
+                }
+                if ui.button(i18n::t("service.query_events")).clicked() {
+                    acts.push(Act::QueryServiceEvents);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.small(i18n::tf(
+                    "service.service_log_path",
+                    &[("path", &service_log.to_string_lossy())],
+                ));
+                if ui.small_button(i18n::t("service.open_service_log")).clicked() {
+                    acts.push(Act::OpenServiceLog);
+                }
+            });
+            ui.small(i18n::t("service.log_admin_tip"));
+            if let Some(text) = self.event_view.clone() {
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("event_view")
+                    .max_height(140.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text.clone()).size(11.5).monospace(),
+                            )
+                            .selectable(true)
+                            .wrap(),
+                        );
+                    });
+                if ui.small_button(i18n::t("service.copy_output")).clicked() {
+                    acts.push(Act::Copy(text));
+                }
+            }
+        });
+    }
+
+    /// 页面顶部的“这页是干嘛 / 去哪配置”说明卡。
+    fn ui_intro(
+        &mut self,
+        ui: &mut egui::Ui,
+        title_key: &'static str,
+        body_key: &'static str,
+        links: &[(&'static str, &str)],
+        acts: &mut Vec<Act>,
+    ) {
+        theme::card(self.dark).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(egui::RichText::new(i18n::t(title_key)).strong());
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(i18n::t(body_key)).wrap());
+            if !links.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for (label_key, url) in links {
+                        if ui.link(i18n::t(label_key)).clicked() {
+                            acts.push(Act::OpenUrl((*url).to_string()));
+                        }
+                    }
+                });
+            }
+        });
         ui.add_space(10.0);
-        self.ui_stats(ui, &p.id);
     }
 
     fn ui_stats(&mut self, ui: &mut egui::Ui, pid: &str) {
@@ -3326,6 +3988,14 @@ impl PanelApp {
                     .hint_text(i18n::t("logs.search")),
             );
             theme::checkbox(ui, &mut self.log_paused, &i18n::t("logs.pause"));
+            theme::checkbox(
+                ui,
+                &mut self.logs_active_only,
+                &i18n::t("logs.active_only"),
+            );
+            if ui.small_button(i18n::t("logs.open_dir")).clicked() {
+                acts.push(Act::OpenLogDir);
+            }
             if ui.small_button(i18n::t("logs.collapse")).clicked() {
                 self.logs_open = false;
             }
@@ -3337,6 +4007,14 @@ impl PanelApp {
             }
         });
         ui.separator();
+        let history_count = self.log_entries.iter().filter(|e| e.history).count();
+        if history_count > 0 {
+            let path = self.log_history_path.clone().unwrap_or_default();
+            ui.small(i18n::tf(
+                "logs.history_notice",
+                &[("n", &history_count.to_string()), ("path", &path)],
+            ));
+        }
         let filter = self.log_filter.clone();
         let prof = self.log_profile.clone();
         let search = self.log_search.to_lowercase();
@@ -3346,6 +4024,9 @@ impl PanelApp {
             .stick_to_bottom(!self.log_paused)
             .show(ui, |ui| {
                 for e in &self.log_entries {
+                    if self.logs_active_only && e.history {
+                        continue;
+                    }
                     if prof != "all" && e.pid != prof {
                         continue;
                     }
@@ -3358,22 +4039,32 @@ impl PanelApp {
                     if !search.is_empty() && !e.log.message.to_lowercase().contains(&search) {
                         continue;
                     }
-                    let color = match e.log.level.as_str() {
-                        "error" | "fatal" => theme::danger(self.dark),
-                        "warn" => theme::warn(self.dark),
-                        "debug" => theme::muted_color(ui.ctx()),
-                        _ => {
-                            if dark {
-                                egui::Color32::from_rgb(0xC8, 0xCC, 0xD1)
-                            } else {
-                                egui::Color32::from_rgb(0x33, 0x39, 0x40)
+                    let color = if e.history {
+                        theme::muted_color(ui.ctx())
+                    } else {
+                        match e.log.level.as_str() {
+                            "error" | "fatal" => theme::danger(self.dark),
+                            "warn" => theme::warn(self.dark),
+                            "debug" => theme::muted_color(ui.ctx()),
+                            _ => {
+                                if dark {
+                                    egui::Color32::from_rgb(0xC8, 0xCC, 0xD1)
+                                } else {
+                                    egui::Color32::from_rgb(0x33, 0x39, 0x40)
+                                }
                             }
                         }
+                    };
+                    let prefix = if e.history {
+                        format!("[{}] ", i18n::t("logs.history_tag"))
+                    } else {
+                        String::new()
                     };
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
-                                "[{}] [{}] {}",
+                                "{}[{}] [{}] {}",
+                                prefix,
                                 short_time(&e.log.time),
                                 e.source,
                                 e.log.message
@@ -3549,13 +4240,27 @@ impl eframe::App for PanelApp {
             }
         }
 
+        // 服务面板可见期间每 5 秒轻量刷新一次：服务可能在托盘/外部被启停。
+        let service_page = matches!(
+            self.cfg.selected().map(|p| p.mode.as_str()),
+            Some("token") | Some("local")
+        );
+        if service_page
+            && self
+                .owner_checked
+                .map(|t| t.elapsed() > Duration::from_secs(5))
+                .unwrap_or(true)
+        {
+            self.refresh_service();
+            ctx.request_repaint_after(Duration::from_secs(5));
+        }
+
         let mut acts: Vec<Act> = Vec::new();
         if !self.exit_requested {
             self.ui_sidebar(ctx, &mut acts);
 
             let pid = self.cfg.selected_id();
             let p = self.cfg.selected().cloned();
-            let state = self.inst(&pid).map(|i| i.state).unwrap_or(RunState::Idle);
             let pal = theme::palette(self.dark);
 
             egui::TopBottomPanel::top("header")
@@ -3566,7 +4271,7 @@ impl eframe::App for PanelApp {
                 )
                 .show(ctx, |ui| {
                     if let Some(profile) = &p {
-                        self.ui_header(ui, &pid, profile, state, &mut acts);
+                        self.ui_header(ui, &pid, profile, &mut acts);
                     }
                 });
 
@@ -3592,7 +4297,7 @@ impl eframe::App for PanelApp {
                 .show(ctx, |ui| {
                     let Some(mut p) = p.clone() else { return };
                     let url = self.url_for(&pid);
-                    let locked = state.running();
+                    let locked = self.carrier(&pid).active();
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -3815,14 +4520,57 @@ fn now_tag() -> String {
     d.to_string()
 }
 
-fn open_log_file() -> Option<std::fs::File> {
+/// 侧栏改名按钮里的矢量铅笔：不依赖字体字形。
+fn paint_pencil(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let a = egui::pos2(rect.min.x + 1.0, rect.max.y - 1.0);
+    let b = egui::pos2(rect.max.x - 1.0, rect.min.y + 1.0);
+    let dir = (b - a).normalized();
+    let n = egui::vec2(-dir.y, dir.x) * rect.width().min(rect.height()) * 0.10;
+    painter.line_segment([a + dir * 3.0, b], egui::Stroke::new(1.6_f32, color));
+    painter.add(egui::Shape::convex_polygon(
+        vec![a, a + dir * 4.5 + n, a + dir * 4.5 - n],
+        color,
+        egui::Stroke::NONE,
+    ));
+    let q = a + dir * (b - a).length() * 0.72;
+    painter.line_segment(
+        [q + n * 1.5, q - n * 1.5],
+        egui::Stroke::new(1.4_f32, color),
+    );
+}
+
+fn mode_label(mode: &str) -> String {
+    match mode {
+        "token" => i18n::t("mode.token"),
+        "local" => i18n::t("mode.local"),
+        _ => i18n::t("mode.quick"),
+    }
+}
+
+/// 解析 `[time] [source] level message` 形式的日志行。
+fn parse_history_line(line: &str) -> Option<(String, String, String, String)> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"^\[([^\]]*)\]\s*\[([^\]]*)\]\s*([^\s]+)\s(.+)$").unwrap()
+    });
+    let c = re.captures(line)?;
+    Some((
+        c[1].to_string(),
+        c[2].to_string(),
+        c[3].to_string(),
+        c[4].to_string(),
+    ))
+}
+
+fn open_log_file() -> (Option<std::fs::File>, Option<std::path::PathBuf>) {
     config::ensure_dirs();
     let path = config::log_dir().join(format!("panel-{}.log", now_tag()));
-    std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)
-        .ok()
+        .open(&path)
+        .ok();
+    (file, Some(path))
 }
 
 fn extract_url(line: &str) -> Option<String> {

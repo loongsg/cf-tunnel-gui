@@ -2,7 +2,7 @@
 
 **简体中文** | [English](README.en.md)
 
-一个面向 Windows 的 Cloudflare Tunnel 图形面板：调用 Cloudflare 官方 `cloudflared.exe`，把快速隧道、Token 命名隧道和本地托管隧道的常用操作收进一个约 6 MB 的单文件 EXE，界面支持简体中文与 English。v2.2.6 修复实机反馈的四个问题：服务装好后启动报「系统找不到指定的文件」（ImagePath 曾是相对路径）、服务失败后状态不自动刷新、托盘「退出」留下空白窗口、托盘唤回后 1–2 秒内点关闭无效。
+一个面向 Windows 的 Cloudflare Tunnel 图形面板：调用 Cloudflare 官方 `cloudflared.exe`，把快速隧道、Token 命名隧道和本地托管隧道的常用操作收进一个约 6 MB 的单文件 EXE，界面支持简体中文与 English。v2.2.7 把「这条隧道现在由谁在跑」讲清楚：服务卡片可启动/停止服务，状态与侧栏/顶栏同源；服务属于别的配置时明确提示并禁止误操作；页面顶部说明本页能做什么、去哪配置；日志重启后回填上次最近 300 行；事件查看器、服务日志、`tunnel info`、`ingress rule`、`cleanup` 都能在面板里直接打开。
 
 [![Release](https://img.shields.io/github/v/release/loongsg/cf-tunnel-gui?label=release&color=orange)](https://github.com/loongsg/cf-tunnel-gui/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -17,7 +17,7 @@
 | --- | --- |
 | ![深色主界面](docs/screenshots/main-dark.png) | ![深色设置页](docs/screenshots/settings-dark.png) |
 
-| 入口规则（ingress） | 关于页 |
+| 服务卡片（含归属与启停） | 关于页 |
 | --- | --- |
 | ![入口规则](docs/screenshots/ingress.png) | ![关于页](docs/screenshots/about.png) |
 
@@ -41,6 +41,19 @@
 - 快速隧道：一条命令拿到 `*.trycloudflare.com` 临时地址，适合临时演示。
 - Token 命名隧道：粘贴 Cloudflare 控制台生成的 Tunnel Token，使用后台绑定的固定域名。
 - 本地托管隧道：浏览器授权登录 Cloudflare，创建/选择隧道、维护 ingress、绑定 DNS 路由，再由本地 `cloudflared` 运行。
+
+**服务状态一条线**
+
+- 服务卡片新增「启动服务 / 停止服务」，管理员直接执行，普通用户走 UAC。
+- 服务归属写进注册表并在卡片显示；服务属于别的配置时，重启/同步/停止/卸载禁用并给出提示，安装前弹「覆盖」确认。
+- 侧栏、顶栏、服务卡片共用一个运行载体：服务在跑就显示「服务运行中」，顶栏按钮变成「停止服务」，不会再出现「服务在跑、面板还能启动」的重复连接器。
+
+**说明与排障**
+
+- Token 页、本地页顶部说明「这页做什么、配置在哪、官方文档在哪」，附可点击链接。
+- 事件查看器一键打开；可读取最近 20 条 cloudflared 事件；服务日志路径可见可打开。
+- 重启面板后日志自动回填上次运行最近 300 行（灰色「历史」标记），可切「只看本次」，清空只清视图；旁边有「打开日志目录」。
+- 本地页新增 `tunnel info`（活跃连接）、`ingress rule`（URL 命中哪条规则）、`tunnel cleanup`（断开旧连接器，带确认）。
 
 **多配置与并行**
 
