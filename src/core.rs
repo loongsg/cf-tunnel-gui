@@ -406,6 +406,29 @@ pub fn tail_lines(text: &str, n: usize) -> String {
     lines[start..].join("\n")
 }
 
+/// 从 `sc qc` 输出里取 `BINARY_PATH_NAME`，也就是 SCM 真正会执行的命令行。
+pub fn parse_binary_path_name(text: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?im)^\s*BINARY_PATH_NAME\s*:\s*(.+?)\s*$").unwrap()
+    });
+    re.captures(text)
+        .map(|c| c[1].trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 从 `sc start` 的输出里取 Windows 错误码，例如“[SC] StartService 失败 2: …”。
+pub fn service_error_code(text: &str) -> Option<u32> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        // `sc` 的中英文输出形如 “[SC] StartService 失败 2:” / “FAILED 5:”，
+        // 统一按 StartService 之后的第一个数字取错误码。
+        Regex::new(r"(?i)startservice[^0-9]{0,20}(\d{1,5})").unwrap()
+    });
+    let code = re.captures(text)?.get(1)?.as_str().parse::<u32>().ok()?;
+    Some(code)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,6 +640,31 @@ office tunnel   9a1c7d2e-1111-2222-3333-444455556666 2025-02-03 09:30:00  -\n";
         let text = "a\n\nb\nc\nd\n";
         assert_eq!(tail_lines(&text, 2), "c\nd");
         assert_eq!(tail_lines("only", 3), "only");
+    }
+
+    #[test]
+    fn parse_binary_path_name_from_sc_qc() {
+        let text = "SERVICE_NAME: cloudflared\n        TYPE               : 10  WIN32_OWN_PROCESS\n        START_TYPE         : 2   AUTO_START\n        BINARY_PATH_NAME   : \"C:\\tools\\cloudflared.exe\" --config=\"C:\\Windows\\System32\\config\\systemprofile\\.cloudflared\\config.yml\" tunnel run\n        DISPLAY_NAME       : Cloudflare Tunnel\n";
+        let got = parse_binary_path_name(text).unwrap();
+        assert!(got.starts_with("\"C:\\tools\\cloudflared.exe\""));
+        assert!(got.ends_with("tunnel run"));
+        assert!(parse_binary_path_name("SERVICE_NAME: cloudflared").is_none());
+    }
+
+    #[test]
+    fn service_error_code_from_sc_start() {
+        assert_eq!(
+            service_error_code(concat!(
+                "[SC] StartService \u{5931}\u{8d25} 2:\n\n",
+                "\u{7cfb}\u{7edf}\u{627e}\u{4e0d}\u{5230}\u{6307}\u{5b9a}\u{7684}\u{6587}\u{4ef6}\u{3002}"
+            )),
+            Some(2)
+        );
+        assert_eq!(
+            service_error_code("[SC] StartService FAILED 5:\n\nAccess is denied."),
+            Some(5)
+        );
+        assert_eq!(service_error_code("\u{670d}\u{52a1}\u{5df2}\u{542f}\u{52a8}"), None);
     }
 
     #[test]

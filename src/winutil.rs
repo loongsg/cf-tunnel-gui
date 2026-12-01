@@ -73,7 +73,21 @@ pub fn show_main_window() {
             0,
             SWP_NOMOVE | SWP_NOSIZE,
         );
-        SetForegroundWindow(hwnd);
+        if SetForegroundWindow(hwnd) == 0 {
+            // 前台锁定（例如刚点过托盘菜单）时 SetForegroundWindow 会静默失败：
+            // 临时把当前线程的输入队列挂到目标线程，再试一次，成功后立即解除。
+            use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+            use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+            let mut pid: u32 = 0;
+            let target_tid = GetWindowThreadProcessId(hwnd, &mut pid);
+            let self_tid = GetCurrentThreadId();
+            if target_tid != 0 && target_tid != self_tid
+                && AttachThreadInput(self_tid, target_tid, 1) != 0
+            {
+                SetForegroundWindow(hwnd);
+                AttachThreadInput(self_tid, target_tid, 0);
+            }
+        }
         BringWindowToTop(hwnd);
     }
 }
@@ -245,6 +259,57 @@ pub fn local_service_dir() -> std::path::PathBuf {
     std::path::PathBuf::new()
 }
 
+/// 去掉 `\\?\` 前缀，写进 `ImagePath` 时更直观，也避免个别工具不认。
+fn strip_verbatim(path: &str) -> String {
+    path.strip_prefix("\\\\?\\").unwrap_or(path).to_string()
+}
+
+/// 把 cloudflared 路径归一化成绝对路径，并确认文件真的存在。
+///
+/// `config.json` 里可能存的是相对路径（便携模式把同目录的 `cloudflared.exe`
+/// 存成 `"cloudflared.exe"`）；一旦原样写进服务 `ImagePath`，SCM 会从 System32
+/// 去找这个相对路径，直接报“系统找不到指定的文件”（错误 2）。
+#[cfg(windows)]
+pub fn absolute_exe(path: &str) -> Result<std::path::PathBuf, String> {
+    let raw = path.trim();
+    if raw.is_empty() {
+        return Err(crate::i18n::t("error.cloudflared_path_missing"));
+    }
+    let p = std::path::Path::new(raw);
+    if p.is_absolute() {
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if canon.is_file() {
+            return Ok(std::path::PathBuf::from(strip_verbatim(
+                &canon.to_string_lossy(),
+            )));
+        }
+        return Err(crate::i18n::tf(
+            "error.cloudflared_abs_missing",
+            &[("tried", raw)],
+        ));
+    }
+    let mut tried: Vec<String> = Vec::new();
+    for cand in crate::config::absolute_candidates(p) {
+        let shown = cand.to_string_lossy().into_owned();
+        if cand.is_file() {
+            let canon = std::fs::canonicalize(&cand).unwrap_or(cand);
+            return Ok(std::path::PathBuf::from(strip_verbatim(
+                &canon.to_string_lossy(),
+            )));
+        }
+        tried.push(shown);
+    }
+    Err(crate::i18n::tf(
+        "error.cloudflared_abs_missing",
+        &[("tried", &tried.join("\n"))],
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn absolute_exe(_path: &str) -> Result<std::path::PathBuf, String> {
+    Err(crate::i18n::t("error.windows_only"))
+}
+
 #[cfg(windows)]
 pub fn service_helper_if_requested() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -306,14 +371,19 @@ fn copy_with_backup(src: &std::path::Path, dest: &std::path::Path) -> Result<(),
 }
 
 /// 用注册表 API 直接写 `ImagePath`，避免 `sc config` 的引号与空格转义坑。
+/// 写完立刻用 `sc qc` 读回校验，确保 SCM 看到的就是我们期望的命令行。
 #[cfg(windows)]
-fn set_service_image_path(cloudflared: &str, config: &std::path::Path) -> Result<(), String> {
+fn set_service_image_path(
+    exe: &std::path::Path,
+    config: &std::path::Path,
+) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::*;
+    let exe_str = strip_verbatim(&exe.to_string_lossy());
     let sub = wide("SYSTEM\\CurrentControlSet\\Services\\cloudflared");
     let value_name = wide("ImagePath");
     let cmdline = format!(
         "\"{}\" --config=\"{}\" tunnel run",
-        cloudflared,
+        exe_str,
         config.to_string_lossy()
     );
     let data: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
@@ -338,6 +408,16 @@ fn set_service_image_path(cloudflared: &str, config: &std::path::Path) -> Result
             ));
         }
     }
+
+    // 读回校验：写进去和 SCM 读到的必须一致，否则会在 `sc start` 才暴露成错误 2。
+    let readback = crate::cloudflared::service_image_path().unwrap_or_default();
+    let normalized = readback.replace('"', "").replace("\\\\", "\\");
+    if normalized.trim().is_empty() || !normalized.contains(&exe_str) {
+        return Err(crate::i18n::tf(
+            "error.service_image_path",
+            &[("expected", &cmdline), ("actual", &readback)],
+        ));
+    }
     Ok(())
 }
 
@@ -345,7 +425,9 @@ fn set_service_image_path(cloudflared: &str, config: &std::path::Path) -> Result
 /// 安装服务、改写 ImagePath，最后启动服务。
 #[cfg(windows)]
 fn install_local_service(cf: &str, sync_only: bool) -> Result<String, String> {
-    if cf.trim().is_empty() {
+    let exe = absolute_exe(cf)?;
+    let exe_str = exe.to_string_lossy().into_owned();
+    if exe_str.trim().is_empty() {
         return Err(crate::i18n::t("error.cloudflared_path_missing"));
     }
     let profile_json = std::env::var("CFP_LOCAL_PROFILE").unwrap_or_default();
@@ -392,7 +474,7 @@ fn install_local_service(cf: &str, sync_only: bool) -> Result<String, String> {
 
     // 先校验 ingress，避免服务装好了却因为配置写错反复重启。
     crate::cloudflared::run_capture(
-        cf,
+        &exe_str,
         &[
             "tunnel".into(),
             "ingress".into(),
@@ -417,7 +499,7 @@ fn install_local_service(cf: &str, sync_only: bool) -> Result<String, String> {
         if sync_only {
             return Err(crate::i18n::t("error.service_not_installed_restart"));
         }
-        crate::cloudflared::run_capture(cf, &["service".into(), "install".into()], &[]).map_err(
+        crate::cloudflared::run_capture(&exe_str, &["service".into(), "install".into()], &[]).map_err(
             |e| {
                 crate::i18n::tf(
                     "error.local_service_step",
@@ -429,7 +511,7 @@ fn install_local_service(cf: &str, sync_only: bool) -> Result<String, String> {
             },
         )?;
     }
-    set_service_image_path(cf, &config)?;
+    set_service_image_path(&exe, &config)?;
     crate::cloudflared::service_restart()?;
 
     Ok(if sync_only {
@@ -502,7 +584,8 @@ fn wait_result(result_file: &std::path::Path) -> Result<String, String> {
 
 #[cfg(windows)]
 pub fn elevate_service(install: bool, cloudflared: &str, token: &str) -> Result<String, String> {
-    std::env::set_var("CFP_CLOUDFLARED", cloudflared);
+    let exe = absolute_exe(cloudflared)?;
+    std::env::set_var("CFP_CLOUDFLARED", exe.to_string_lossy().to_string());
     std::env::set_var("CFP_TUNNEL_TOKEN", token);
     let launched = run_elevated(if install {
         ARG_SERVICE_INSTALL
@@ -534,7 +617,8 @@ pub fn elevate_local_service(
     safe.token_enc = String::new();
     let profile_json = serde_json::to_string(&safe).map_err(|e| e.to_string())?;
 
-    std::env::set_var("CFP_CLOUDFLARED", cloudflared);
+    let exe = absolute_exe(cloudflared)?;
+    std::env::set_var("CFP_CLOUDFLARED", exe.to_string_lossy().to_string());
     std::env::set_var("CFP_LOCAL_PROFILE", profile_json);
     std::env::set_var("CFP_CERT_SRC", cert.to_string_lossy().to_string());
     std::env::set_var("CFP_CREDS_SRC", creds.to_string_lossy().to_string());

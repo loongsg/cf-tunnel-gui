@@ -104,6 +104,8 @@ enum Act {
     ServiceSyncLocal,
     ServiceUninstall,
     ServiceRestart,
+    /// 读取 sc qc cloudflared 原文用于排查服务启动失败。
+    ServiceDiag,
     RefreshService,
     BrowseExe,
     DetectExe,
@@ -293,8 +295,8 @@ pub struct PanelApp {
     first_frame: bool,
     settings_view: bool,
     renaming: Option<(String, String)>,
-    /// 托盘唤回后需要跳过 `close_requested` 的帧数，避免“刚显示又被隐藏”。
-    suppress_close: u8,
+    /// 托盘唤回后的关闭保护窗口：这段时间内收到的 `close_requested` 视为残留请求。
+    restore_guard_until: Option<Instant>,
     /// 窗口当前是否处于“最小化到托盘”的隐藏状态。
     hidden: bool,
 
@@ -361,7 +363,7 @@ impl PanelApp {
             first_frame: true,
             settings_view: false,
             renaming: None,
-            suppress_close: 0,
+            restore_guard_until: None,
             hidden: false,
             service_state,
             login_url: None,
@@ -445,16 +447,31 @@ impl PanelApp {
     /// 把主窗口从托盘/隐藏状态拉回前台。
     ///
     /// 先让 Win32 直接把窗口显示出来（不依赖 eframe 是否跑帧），
-    /// 再补一次 Viewport 指令同步窗口状态，最后压掉两帧关闭请求。
+    /// 再补一次 Viewport 指令同步窗口状态，并开启一个 250ms 的关闭保护窗口，
+    /// 用来吞掉显示瞬间可能残留的关闭请求。
     fn restore_window(&mut self, ctx: &egui::Context) {
         crate::winutil::show_main_window();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        // 隐藏期间系统可能已积压了一次关闭请求，这里先主动取消。
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         if self.hidden {
             self.hidden = false;
         }
-        self.suppress_close = 2;
+        self.restore_guard_until = Some(Instant::now() + Duration::from_millis(250));
         ctx.request_repaint();
+    }
+
+    /// 关闭保护是否仍在时间窗内；过期即恢复，不需要等帧。
+    fn restore_guard_active(&mut self) -> bool {
+        match self.restore_guard_until {
+            Some(t) if Instant::now() < t => true,
+            Some(_) => {
+                self.restore_guard_until = None;
+                false
+            }
+            None => false,
+        }
     }
 
     fn save_now(&mut self) {
@@ -466,7 +483,14 @@ impl PanelApp {
 
     fn cf_path(&mut self) -> Option<String> {
         if self.cf.is_ready() {
-            Some(self.cf.path.trim().to_string())
+            // 服务 ImagePath 必须是绝对路径，这里统一归一化后再交给服务安装/提权流程。
+            match config::resolve_path(self.cf.path.trim()) {
+                Some(abs) => Some(abs),
+                None => {
+                    self.set_error(i18n::t("error.cf_not_found_settings"));
+                    None
+                }
+            }
         } else {
             self.set_error(i18n::t("error.cf_not_found_settings"));
             None
@@ -845,7 +869,7 @@ impl PanelApp {
         }
     }
 
-    fn drain_op_events(&mut self) {
+    fn drain_op_events(&mut self, ctx: &egui::Context) {
         let events: Vec<OpEvent> = std::iter::from_fn(|| self.op_rx.try_recv().ok()).collect();
         for ev in events {
             match ev {
@@ -941,6 +965,10 @@ impl PanelApp {
                 OpEvent::Service(Err(e)) => {
                     self.op_busy = self.op_busy.saturating_sub(1);
                     self.set_error(e);
+                    // 失败的安装/重启同样会改变服务状态（例如装出来了但没起来），
+                    // 不能只在成功分支刷新，否则卡片会一直停在旧状态。
+                    self.service_state = cloudflared::service_status();
+                    ctx.request_repaint();
                 }
             }
         }
@@ -1392,6 +1420,10 @@ impl PanelApp {
             Act::ServiceSyncLocal => self.op_service_local(true),
             Act::ServiceUninstall => self.op_service(false),
             Act::ServiceRestart => self.op_service_restart(),
+            Act::ServiceDiag => {
+                let text = cloudflared::service_config_text();
+                self.set_error(text);
+            }
             Act::RefreshService => {
                 self.service_state = cloudflared::service_status();
                 self.notify(i18n::t("toast.service_refreshed"));
@@ -1501,6 +1533,7 @@ impl PanelApp {
 
     fn quit(&mut self, ctx: &egui::Context) {
         self.exit_requested = true;
+        self.restore_guard_until = None;
         self.shutdown_all();
         self.save_now();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2447,11 +2480,22 @@ impl PanelApp {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(i18n::t("service.title")).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button(i18n::t("service.refresh")).clicked() {
-                        acts.push(Act::RefreshService);
-                    }
-                });
+                // 诊断按钮放在标题旁，避免英文长按钮在窄窗口里把右侧「刷新」挤出边界。
+                if ui
+                    .small_button("?")
+                    .on_hover_text(format!(
+                        "{} — {}",
+                        i18n::t("service.diagnostics"),
+                        i18n::t("service.diagnostics_tip")
+                    ))
+                    .clicked()
+                {
+                    acts.push(Act::ServiceDiag);
+                }
+                // 与诊断按钮一样靠左排：右对齐在宽表格把内容撑出视口时会被裁掉。
+                if ui.small_button(i18n::t("service.refresh")).clicked() {
+                    acts.push(Act::RefreshService);
+                }
             });
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -2833,11 +2877,22 @@ impl PanelApp {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(i18n::t("service.title")).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button(i18n::t("service.refresh")).clicked() {
-                        acts.push(Act::RefreshService);
-                    }
-                });
+                // 诊断按钮放在标题旁，避免英文长按钮在窄窗口里把右侧「刷新」挤出边界。
+                if ui
+                    .small_button("?")
+                    .on_hover_text(format!(
+                        "{} — {}",
+                        i18n::t("service.diagnostics"),
+                        i18n::t("service.diagnostics_tip")
+                    ))
+                    .clicked()
+                {
+                    acts.push(Act::ServiceDiag);
+                }
+                // 与诊断按钮一样靠左排：右对齐在宽表格把内容撑出视口时会被裁掉。
+                if ui.small_button(i18n::t("service.refresh")).clicked() {
+                    acts.push(Act::RefreshService);
+                }
             });
             ui.horizontal(|ui| {
                 ui.small(i18n::t("service.status"));
@@ -3395,11 +3450,11 @@ impl eframe::App for PanelApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.suppress_close > 0 {
-                // 刚被托盘拉起来时，系统可能还挂着上一次的关闭请求；
-                // 直接忽略两帧，避免窗口一显示就又被隐藏。
-                self.suppress_close -= 1;
+            if self.restore_guard_active() {
+                // 刚被托盘拉起来时，系统可能还挂着上一次的关闭请求：这段时间窗内
+                // 视为残留请求，压掉并立刻重绘，让下一次真实点击照常生效。
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.request_repaint();
             } else if self.exit_requested {
                 self.shutdown_all();
                 self.save_now();
@@ -3431,8 +3486,10 @@ impl eframe::App for PanelApp {
                 }
                 crate::tray::TrayAction::Stop => self.stop_all(),
                 crate::tray::TrayAction::Exit => {
-                    self.restore_window(ctx);
+                    // 没有隧道在跑时不需要确认，也不要把窗口亮出来再关掉——那样
+                    // 会出现一个来不及重绘的空白窗口。
                     if self.running_count() > 0 {
+                        self.restore_window(ctx);
                         self.ask_exit();
                     } else {
                         self.quit(ctx);
@@ -3446,7 +3503,7 @@ impl eframe::App for PanelApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(400));
         }
 
-        self.drain_op_events();
+        self.drain_op_events(ctx);
 
         let pids: Vec<String> = self.rxs.keys().cloned().collect();
         for pid in pids {

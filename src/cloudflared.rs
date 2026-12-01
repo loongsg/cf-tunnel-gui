@@ -117,7 +117,15 @@ pub fn detect_exe() -> Option<String> {
     candidates
         .into_iter()
         .find(|p| p.is_file())
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| {
+            if p.is_absolute() {
+                return p.to_string_lossy().into_owned();
+            }
+            let abs = crate::config::absolute_candidates(&p)
+                .into_iter()
+                .find(|c| c.is_file());
+            abs.unwrap_or(p).to_string_lossy().into_owned()
+        })
 }
 
 pub fn cert_path() -> PathBuf {
@@ -715,32 +723,111 @@ pub fn service_restart() -> Result<(), String> {
         let mut stop = Command::new("sc");
         stop.args(["stop", "cloudflared"]);
         hide_window(&mut stop);
-        let stopped = stop.output();
-        let _ = stopped;
+        let _ = stop.output();
 
         std::thread::sleep(std::time::Duration::from_millis(800));
 
-        let mut start = Command::new("sc");
-        start.args(["start", "cloudflared"]);
-        hide_window(&mut start);
-        let out = start.output().map_err(|e| e.to_string())?;
-        let mut text = core::decode_console(&out.stdout);
-        text.push_str(&core::decode_console(&out.stderr));
-        if !out.status.success() || core::is_service_name_invalid(&text) {
-            let detail = core::tail_lines(&text, 8);
-            if detail.is_empty() || core::is_service_name_invalid(&detail) {
+        let mut last = String::new();
+        // 刚创建或刚改过 ImagePath 时 SCM 可能还没读到位，失败后退避 600ms 重试一次。
+        for attempt in 0..2 {
+            let mut start = Command::new("sc");
+            start.args(["start", "cloudflared"]);
+            hide_window(&mut start);
+            let out = start.output().map_err(|e| e.to_string())?;
+            let mut text = core::decode_console(&out.stdout);
+            text.push_str(&core::decode_console(&out.stderr));
+            last = text;
+            if out.status.success() {
+                return Ok(());
+            }
+            // 1056 = 服务实例已在运行，按成功处理。
+            if core::service_error_code(&last) == Some(1056) {
+                return Ok(());
+            }
+            if core::is_service_name_invalid(&last) {
                 return Err(crate::i18n::t("error.service_not_installed_restart"));
             }
-            return Err(crate::i18n::tf(
-                "error.service_restart",
-                &[("output", &crate::config::redact(&detail))],
-            ));
+            if attempt == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            }
         }
-        Ok(())
+        Err(start_error_message(&last))
     }
     #[cfg(not(windows))]
     {
         Err(crate::i18n::t("error.windows_only"))
+    }
+}
+
+/// 按 Windows 错误码把 `sc start` 的失败翻译成可操作的中文提示。
+pub fn start_error_message(text: &str) -> String {
+    let code = core::service_error_code(text);
+    match code {
+        Some(2) => {
+            let image = service_image_path().unwrap_or_default();
+            crate::i18n::tf("error.service_start_missing_exe", &[("path", &image)])
+        }
+        Some(5) => crate::i18n::t("error.service_start_denied"),
+        Some(1053) => crate::i18n::t("error.service_start_timeout"),
+        other => {
+            let detail = crate::config::redact(&core::tail_lines(text, 8));
+            match (other, detail.is_empty()) {
+                (_, true) => crate::i18n::t("error.service_start_generic_no_output"),
+                (Some(c), false) => crate::i18n::tf(
+                    "error.service_start_generic",
+                    &[("code", &c.to_string()), ("output", &detail)],
+                ),
+                (None, false) => crate::i18n::tf("error.service_restart", &[("output", &detail)]),
+            }
+        }
+    }
+}
+
+/// 读取服务注册的 ImagePath（`sc qc cloudflared` 里的 `BINARY_PATH_NAME`）。
+pub fn service_image_path() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let text = service_query_config()?;
+        core::parse_binary_path_name(&text)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// `sc qc cloudflared` 的原文，用于面板里的「服务诊断」。
+pub fn service_config_text() -> String {
+    #[cfg(windows)]
+    {
+        match service_query_config() {
+            Some(text) => crate::config::redact(&text),
+            None => crate::i18n::t("error.service_query_failed"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        crate::i18n::t("error.windows_only")
+    }
+}
+
+#[cfg(windows)]
+fn service_query_config() -> Option<String> {
+    let mut cmd = Command::new("sc");
+    cmd.args(["qc", "cloudflared"]);
+    hide_window(&mut cmd);
+    let out = cmd.output().ok()?;
+    let mut text = core::decode_console(&out.stdout);
+    let err = core::decode_console(&out.stderr);
+    if !err.trim().is_empty() {
+        text.push('\n');
+        text.push_str(err.trim());
+    }
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
     }
 }
 

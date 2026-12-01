@@ -347,5 +347,15 @@
   "about.docs": "使用说明",
   "mode.short_quick": "快速",
   "mode.short_token": "令牌",
-  "mode.short_local": "本地"
+  "mode.short_local": "本地",
+  "error.service_start_missing_exe": "服务启动失败：系统找不到指定的文件（错误 2）。服务注册的可执行路径是：\n{path}\n请确认该文件仍然存在；不存在就重新在面板里选择 cloudflared.exe，再点「安装为服务」重写路径。",
+  "error.service_start_denied": "服务启动被系统拒绝（错误 5：拒绝访问）。请用管理员身份重新打开面板后再试。",
+  "error.service_start_timeout": "服务启动超时（错误 1053：服务未能及时响应启动请求）。请稍等几秒再点「刷新」，并查看 cloudflared.log 或事件查看器。",
+  "error.service_start_generic": "服务启动失败（错误 {code}）：\n{output}",
+  "error.service_start_generic_no_output": "服务启动失败，但没有拿到系统输出。请点「服务诊断」查看服务配置，或用管理员命令行执行：sc start cloudflared",
+  "error.cloudflared_abs_missing": "找不到 cloudflared.exe 的绝对路径，已尝试：\n{tried}\n请重新在设置里选择 cloudflared.exe。",
+  "error.service_image_path": "服务路径写入后校验不一致。\n期望：{expected}\n读回：{actual}",
+  "error.service_query_failed": "无法读取服务配置（sc qc 没有返回内容）。",
+  "service.diagnostics": "服务诊断",
+  "service.diagnostics_tip": "查看系统实际注册的服务启动命令（sc qc cloudflared），排查启动失败用。"
 }

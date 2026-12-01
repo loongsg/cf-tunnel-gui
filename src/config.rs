@@ -322,22 +322,36 @@ pub fn store_path(path: &str) -> String {
     }
 }
 
-/// 解析保存的路径：绝对存在则用；否则按配置目录解析；仍不存在返回 None。
+/// 解析保存的路径：绝对存在则用；否则按配置目录、当前目录还原成绝对路径。
+///
+/// 返回值一律是**绝对路径**：Windows 服务的 `ImagePath` 由 SCM 在 System32 下启动，
+/// 相对路径会直接变成“系统找不到指定的文件”（错误 2）。
 pub fn resolve_path(saved: &str) -> Option<String> {
-    if saved.trim().is_empty() {
+    let saved = saved.trim();
+    if saved.is_empty() {
         return None;
     }
     let p = Path::new(saved);
-    if p.is_file() {
-        return Some(p.to_string_lossy().into_owned());
+    if p.is_absolute() {
+        return p.is_file().then(|| p.to_string_lossy().into_owned());
     }
-    if p.is_relative() {
-        let joined = config_dir().join(p);
-        if joined.is_file() {
-            return Some(joined.to_string_lossy().into_owned());
-        }
+    absolute_candidates(p)
+        .into_iter()
+        .find(|c| c.is_file())
+        .map(|c| c.to_string_lossy().into_owned())
+}
+
+/// 相对路径的候选绝对路径：先按配置目录（`store_path` 就是相对它存的），
+/// 再按 EXE 同目录，最后按当前工作目录。
+pub fn absolute_candidates(p: &Path) -> Vec<PathBuf> {
+    let mut cands = vec![config_dir().join(p)];
+    if let Some(dir) = exe_dir() {
+        cands.push(dir.join(p));
     }
-    None
+    if let Ok(cwd) = std::env::current_dir() {
+        cands.push(cwd.join(p));
+    }
+    cands
 }
 
 /// EXE 同目录存在旧 %APPDATA% 配置时迁移过来（仅首次）。
@@ -683,6 +697,28 @@ mod tests {
         let old: Config =
             serde_json::from_str(r#"{"version":2,"ui":{"theme":"dark"},"profiles":[]}"#).unwrap();
         assert_eq!(old.ui.theme, "dark");
+    }
+
+    #[test]
+    fn relative_path_candidates_start_with_config_dir() {
+        let c = absolute_candidates(std::path::Path::new("cloudflared.exe"));
+        assert!(!c.is_empty());
+        assert!(c[0].is_absolute());
+        assert!(c[0].starts_with(config_dir()));
+        assert!(c.iter().all(|p| p.is_absolute()));
+    }
+
+    #[test]
+    fn resolve_path_never_returns_relative() {
+        let dir = std::env::temp_dir();
+        let abs = dir.join("cfp-resolve-test.bin");
+        std::fs::write(&abs, b"x").unwrap();
+        let resolved = resolve_path(&abs.to_string_lossy()).unwrap();
+        assert!(std::path::Path::new(&resolved).is_absolute());
+        assert_eq!(std::path::Path::new(&resolved), abs.as_path());
+        let _ = std::fs::remove_file(&abs);
+        assert!(resolve_path("").is_none());
+        assert!(resolve_path("C:\\definitely-missing-cfp-test.exe").is_none());
     }
 
     #[test]

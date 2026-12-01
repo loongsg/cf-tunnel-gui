@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | **English**
 
-A Windows GUI for Cloudflare Tunnel. It drives the official `cloudflared.exe` and puts Quick Tunnel, Token Tunnel and locally managed tunnel workflows into one portable, single-file EXE of about 6 MB. v2.2.5 fixes the garbled service-restart message, the tray failing to bring the window back, and local-managed tunnels being unable to install as a Windows service; it also stops ingress regex paths from getting a stray leading slash.
+A Windows GUI for Cloudflare Tunnel. It drives the official `cloudflared.exe` and puts Quick Tunnel, Token Tunnel and locally managed tunnel workflows into one portable, single-file EXE of about 6 MB. v2.2.6 fixes four issues reported on real machines: the service failing to start with "the system cannot find the file specified" (ImagePath used to be relative), the service card not refreshing after a failure, the tray Exit leaving a blank window, and the close button being ignored for 1-2 seconds after the tray restores the window.
 
 [![Release](https://img.shields.io/github/v/release/loongsg/cf-tunnel-gui?label=release&color=orange)](https://github.com/loongsg/cf-tunnel-gui/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -65,7 +65,7 @@ A Windows GUI for Cloudflare Tunnel. It drives the official `cloudflared.exe` an
 
 ## Quick start
 
-1. Download [`CloudflareTunnelPanel-v2.2.5.exe`](https://github.com/loongsg/cf-tunnel-gui/releases/latest/download/CloudflareTunnelPanel-v2.2.5.exe) from [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest).
+1. Download [`CloudflareTunnelPanel-v2.2.6.exe`](https://github.com/loongsg/cf-tunnel-gui/releases/latest/download/CloudflareTunnelPanel-v2.2.6.exe) from [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest).
 2. Put the EXE in a writable folder, for example `D:\CloudflareTunnelPanel\`.
 3. Get `cloudflared.exe`: use **Settings → cloudflared executable → Download official cloudflared**, download it manually below, or choose an existing file.
 4. Pick a mode, fill in the parameters and click **Start tunnel**.
@@ -207,6 +207,19 @@ python3 scripts/check-i18n.py
 
 ## Changelog
 
+### v2.2.6
+
+- Fixed "[SC] StartService failed 2: the system cannot find the file specified": in portable mode `cloudflared.exe` was stored as a relative path and that relative string was written verbatim into the service `ImagePath`, so the SCM could not find it when starting from `System32`. Path resolution, the elevated helper and `ImagePath` now always use an absolute path; the value is read back with `sc qc cloudflared` right after writing and a mismatch is reported immediately.
+- `sc start` retries once after 600ms (to absorb SCM lag on newly created services) and maps error codes 2 / 5 / 1053 to actionable messages, including the command line Windows actually registered.
+- The service card now refreshes on failure too: install/restart re-query the service state and repaint either way, so the card no longer stays stale.
+- Tray Exit no longer flashes a blank window: with no tunnel running the app quits straight from the tray without showing the window; with tunnels running it restores the window, cancels any stale close request, then asks for confirmation.
+- The close button now works immediately after the tray restores the window: the old guard counted frames, and a hidden window barely repaints, stretching the guard to 1-2 seconds. It is now a fixed 250ms window that expires on its own.
+- Foreground promotion strengthened: `AttachThreadInput` is used as a fallback when `SetForegroundWindow` fails.
+- New Diagnostics button on the service card runs `sc qc cloudflared` and writes the registered command line into the error card.
+- Version resource updated to 2.2.6.0.
+
+Complete notes: [Release v2.2.6](https://github.com/loongsg/cf-tunnel-gui/releases/tag/v2.2.6).
+
 ### v2.2.5
 
 - "Restart service" now checks the service state first: when the service is not installed it reports "not installed, cannot restart" instead of running `net start`, so the `□` garbage and `NET HELPMSG 2185` are gone.
@@ -268,7 +281,7 @@ See [Release v2.2.4](https://github.com/loongsg/cf-tunnel-gui/releases/tag/v2.2.
 
 ## Known limitations
 
-- v2.2.5 passed the i18n parity check (340 keys), Windows GNU `cargo check`, 36 unit tests run under Wine (including GBK decoding with the OEM code page temporarily set to 936), release EXE cross-compilation, and Wine 6.0.3 virtual-display smoke checks: the local-managed service card, the install confirmation dialog, the not-installed restart message, and a direct `--service-install-local` run whose systemprofile staging and generated `config.yml` were inspected. No real Cloudflare account, cloudflared process, origin service or public network was connected in this cloud environment.
+- v2.2.6 passed the i18n parity check (350 keys), Windows GNU `cargo check`, 40 unit tests run under Wine (including new cases for `sc qc` parsing, `sc start` error-code detection and absolute-path resolution), release EXE cross-compilation, and Wine 6.0.3 virtual-display smoke checks: the local-managed service card, the Diagnostics button, the install confirmation dialog, the tray restore/exit paths, and a direct `--service-install-local` run whose systemprofile staging and generated `config.yml` were inspected. No real Cloudflare account, cloudflared process, origin service or public network was connected in this cloud environment, and Wine has no `sc.exe`/SCM, so the real "error 2" cannot be reproduced there; that item needs a native retest.
 - Native Windows tray, UAC, service installation, DPAPI across users, high-DPI multi-monitor setups, real Cloudflare account connectivity and long-term stability still need native regression.
 - The official `cloudflared service install` writes remote-tunnel runtime parameters into the Windows service configuration by design. The normal startup path already uses an environment variable for the token, but the service-install path remains constrained by the official command form and cannot remove that persisted credential completely.
 - The locally managed mode needs a Cloudflare account and domain permissions.

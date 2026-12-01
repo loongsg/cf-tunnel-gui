@@ -347,5 +347,15 @@
   "about.docs": "Documentation",
   "mode.short_quick": "Quick",
   "mode.short_token": "Token",
-  "mode.short_local": "Local"
+  "mode.short_local": "Local",
+  "error.service_start_missing_exe": "Service failed to start: the system cannot find the file specified (error 2). Registered executable path:\n{path}\nMake sure the file still exists; otherwise pick cloudflared.exe again and click Install as service to rewrite the path.",
+  "error.service_start_denied": "Service start was denied (error 5: access denied). Reopen the panel as administrator and retry.",
+  "error.service_start_timeout": "Service start timed out (error 1053: the service did not respond in time). Wait a few seconds, click Refresh, and check cloudflared.log or Event Viewer.",
+  "error.service_start_generic": "Service failed to start (error {code}):\n{output}",
+  "error.service_start_generic_no_output": "Service failed to start but no system output was captured. Open Service diagnostics to inspect the service config, or run sc start cloudflared in an elevated prompt.",
+  "error.cloudflared_abs_missing": "Could not resolve an absolute path for cloudflared.exe. Tried:\n{tried}\nPlease pick cloudflared.exe again in Settings.",
+  "error.service_image_path": "Service image path verification failed after writing.\nExpected: {expected}\nRead back: {actual}",
+  "error.service_query_failed": "Could not read the service configuration (sc qc returned nothing).",
+  "service.diagnostics": "Diagnostics",
+  "service.diagnostics_tip": "Shows the command Windows actually registered for the service (sc qc cloudflared) to help diagnose start failures."
 }

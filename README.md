@@ -2,7 +2,7 @@
 
 **简体中文** | [English](README.en.md)
 
-一个面向 Windows 的 Cloudflare Tunnel 图形面板：调用 Cloudflare 官方 `cloudflared.exe`，把快速隧道、Token 命名隧道和本地托管隧道的常用操作收进一个约 6 MB 的单文件 EXE，界面支持简体中文与 English。v2.2.5 修复服务重启的乱码提示、托盘唤不回主界面、本地托管隧道无法一键装服务三个实机问题，并顺带修正 ingress 正则路径被多加前导斜杠的问题。
+一个面向 Windows 的 Cloudflare Tunnel 图形面板：调用 Cloudflare 官方 `cloudflared.exe`，把快速隧道、Token 命名隧道和本地托管隧道的常用操作收进一个约 6 MB 的单文件 EXE，界面支持简体中文与 English。v2.2.6 修复实机反馈的四个问题：服务装好后启动报「系统找不到指定的文件」（ImagePath 曾是相对路径）、服务失败后状态不自动刷新、托盘「退出」留下空白窗口、托盘唤回后 1–2 秒内点关闭无效。
 
 [![Release](https://img.shields.io/github/v/release/loongsg/cf-tunnel-gui?label=release&color=orange)](https://github.com/loongsg/cf-tunnel-gui/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -77,7 +77,7 @@
 
 ## 快速开始
 
-1. 到 [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest) 下载 [`CloudflareTunnelPanel-v2.2.5.exe`](https://github.com/loongsg/cf-tunnel-gui/releases/latest/download/CloudflareTunnelPanel-v2.2.5.exe)。
+1. 到 [Releases](https://github.com/loongsg/cf-tunnel-gui/releases/latest) 下载 [`CloudflareTunnelPanel-v2.2.6.exe`](https://github.com/loongsg/cf-tunnel-gui/releases/latest/download/CloudflareTunnelPanel-v2.2.6.exe)。
 2. 把 EXE 放到一个可写目录，例如 `D:\CloudflareTunnelPanel\`。
 3. 准备 `cloudflared.exe`：在「设置 → cloudflared 运行文件」点「一键下载官方 cloudflared」，或按下一节手动下载，也可以点「选择…」指定已有文件。
 4. 选择模式、填写参数，点右上角「启动隧道」。
@@ -230,6 +230,19 @@ python3 scripts/check-i18n.py
 
 ## 版本更新
 
+### v2.2.6
+
+- 修「[SC] StartService 失败 2：系统找不到指定的文件」：便携模式把 `cloudflared.exe` 存成相对路径，旧代码又把相对串原样写进服务 `ImagePath`，SCM 从 `System32` 启动时自然找不到文件。现在解析、提权子进程、`ImagePath` 一律用绝对路径；写注册表后立刻用 `sc qc cloudflared` 读回校验，不一致就当场报错，不再等到启动才失败。
+- `sc start` 失败后等 600ms 重试一次（应对新建服务时的状态延迟），并按错误码 2 / 5 / 1053 给出对症中文提示，附带系统实际注册的启动命令行。
+- 修复服务失败后状态不刷新：安装/重启无论成功失败都会重新查询服务状态并重绘，卡片不再停在旧状态。
+- 修复托盘「退出」出现空白窗口：没有隧道在跑时直接从托盘退出，不再先把窗口显示出来；有隧道时先恢复窗口、立即取消残留关闭请求，再弹退出确认。
+- 修复托盘唤回后 1–2 秒内点关闭无效：原实现按「帧」计数压掉两次关闭请求，窗口隐藏期间几乎不重绘，导致保护期被拉得过长；改为固定的 250ms 时间窗，过期立即恢复，真实点击照常关闭。
+- 托盘唤回加强前台提升：`SetForegroundWindow` 失败时用 `AttachThreadInput` 兜底。
+- 服务卡片新增「服务诊断」按钮，一键执行 `sc qc cloudflared` 并把系统注册的启动命令写进错误卡，方便排查启动失败。
+- 版本资源更新为 2.2.6.0。
+
+完整说明见 [Release v2.2.6](https://github.com/loongsg/cf-tunnel-gui/releases/tag/v2.2.6)。
+
 ### v2.2.5
 
 - 点「重启服务」前先查服务状态：未安装时直接提示「cloudflared 服务尚未安装，无法重启」，不再执行 `net start`，也不会再出现 `□` 乱码和 `NET HELPMSG 2185`。
@@ -293,7 +306,7 @@ python3 scripts/check-i18n.py
 
 ## 已知限制
 
-- v2.2.5 已完成 i18n 对等检查（340 个 key）、Windows GNU 目标 `cargo check`、36 个单元测试（Wine 运行通过，并把 OEM 代码页临时设为 936 验证 GBK 解码）、release EXE 交叉编译，以及在云环境 Wine 6.0.3 + 虚拟显示器中的界面冒烟：本地托管页服务卡片、安装确认框、未装服务的重启提示、直接调用 `--service-install-local` 观察 systemprofile 目录落盘与 config.yml 内容；未在该环境连接真实 Cloudflare 账号、cloudflared 或公网源站。
+- v2.2.6 已完成 i18n 对等检查（350 个 key）、Windows GNU 目标 `cargo check`、40 个单元测试（Wine 运行通过，含新增的 `sc qc` 解析、`sc start` 错误码识别、路径绝对化用例）、release EXE 交叉编译，以及在云环境 Wine 6.0.3 + 虚拟显示器中的界面冒烟：本地托管页服务卡片、服务诊断按钮、安装确认框、托盘唤回与退出路径、直接调用 `--service-install-local` 观察 systemprofile 目录落盘与 config.yml 内容；未在该环境连接真实 Cloudflare 账号、cloudflared 或公网源站；Wine 也没有 `sc.exe`/SCM，无法复现真实的「错误 2」，该项由实机复测确认。
 - Windows 原生托盘图标交互、UAC 提权、真实服务安装与启动、DPAPI 跨用户、高 DPI 多屏、真实 Cloudflare 账号连通和长时稳定性仍需实机回归；Wine 无法复现系统托盘。
 - 官方 `cloudflared service install` 按设计会把远程隧道运行参数写入 Windows 服务配置；本面板普通启动链路已改为环境变量传 Token，但服务安装路径仍受官方命令形态限制，不能把该持久化配置中的 Token 完全移除。
 - 当前只提供简体中文和英语；繁体中文、日语、韩语、俄语、阿拉伯语尚未提供语言包/RTL 布局。
